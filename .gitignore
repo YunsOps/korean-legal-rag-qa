@@ -1,0 +1,11 @@
+# 환경 설정
+.env
+.env.*
+!.env.example
+
+# 로컬 개발 환경
+.venv/
+.vscode/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
