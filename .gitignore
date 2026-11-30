@@ -9,3 +9,6 @@
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+
+# 데이터
+*.parquet
