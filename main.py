@@ -3,6 +3,7 @@ import os
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 
+from app.retrieval import LegalRetriever
 from app.tracing import trace_config, flush_traces
 
 load_dotenv()
@@ -17,10 +18,14 @@ model = ChatOpenAI(
     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
 )
 
-question = "지문: 자료실은 오후 6시에 닫습니다.\n질문: 자료실은 몇 시에 닫나요?"
+question = "광역노후준비지원센터 지정신청을 할 때 필요한 서류는 무엇인가요?"
+retriever = LegalRetriever(search_url=os.environ["RAG_SEARCH_URL"])
 
 try:
-    response = model.invoke(question, config=trace_config("base-model-check"))
-    print(response.content)
+    docs = retriever.invoke(question, config=trace_config("retrieval-check"))
+
+    for rank, doc in enumerate(docs, start=1):
+        print(f"\n[{rank}] {doc.metadata['source']} · {doc.metadata['page']}쪽")
+        print(" ".join(doc.page_content.split())[:160])
 finally:
     flush_traces()

@@ -1,18 +1,26 @@
+"""노트북 검색 API를 LangChain 검색기로 연결함."""
+
+import os
+from pathlib import Path
+
 import httpx
+from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.retrievers import BaseRetriever
 
+load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+
 
 class LegalRetriever(BaseRetriever):
-    search_url: str
+    """질문을 노트북에 보내고 유사도 순서대로 본문과 출처를 반환함."""
+
+    search_url: str | None = None
 
     def _get_relevant_documents(self, query: str) -> list[Document]:
-        """노트북 검색 API의 결과를 LangChain 문서로 변환"""
-        response = httpx.post(
-            self.search_url,
-            json={"question": query},
-            timeout=30.0,
-        )
+        # 저장한 지문으로 평가할 때도 모듈을 사용할 수 있도록 검색 시점에 주소를 읽음.
+        url = self.search_url if self.search_url is not None else os.environ["RAG_SEARCH_URL"]
+        response = httpx.post(url, json={"question": query}, timeout=30.0)
+        # 검색 장애와 정상적인 빈 결과를 구분함.
         response.raise_for_status()
 
         return [
