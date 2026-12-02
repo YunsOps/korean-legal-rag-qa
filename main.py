@@ -1,6 +1,9 @@
+import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 
 import streamlit as st
 import uvicorn
@@ -23,6 +26,8 @@ model = ChatOpenAI(
     temperature=0,
     max_tokens=256,
     max_retries=0,
+    # 단계 알림은 서비스에서 전송하고 HF Endpoint에는 기존 방식으로 완성된 답변 요청
+    disable_streaming=True,
     # Qwen 채팅 템플릿에 전달할 사고 모드 비활성화 옵션
     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
 )
@@ -59,6 +64,42 @@ def answer_question(question: str) -> dict:
 @app.post("/ask")
 def ask(request: AskRequest) -> dict:
     return answer_question(request.question)
+
+
+@app.post("/ask/stream")
+async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
+    """같은 RAG 체인의 검색 완료와 최종 답변을 JSON Lines로 차례로 전송"""
+    retrieval_name = context_chain.get_name()
+    started_at = perf_counter()
+    try:
+        config = trace_config("legal-rag")
+        final_step = None
+        async for event in rag.astream_events(
+            request.question.strip(),
+            config=config,
+            version="v2",
+            include_names=[retrieval_name, config["run_name"]],
+        ):
+            if event["name"] == retrieval_name and event["event"] == "on_chain_start":
+                started_at = perf_counter()
+            if event["event"] != "on_chain_end":
+                continue
+            now = perf_counter()
+            seconds = now - started_at
+            if event["name"] == retrieval_name:
+                # 모델에 전달할 지문이 준비된 시점을 두 단계의 경계로 사용
+                started_at = now
+                yield {"stage": "retrieval", "seconds": seconds}
+            elif not event["parent_ids"]:
+                final_step = {"stage": "generation", "seconds": seconds, "result": event["data"]["output"]}
+        # 체인의 종료 콜백까지 처리한 뒤 UI에 최종 응답 전달
+        if final_step is None:
+            raise RuntimeError("RAG 체인의 최종 응답 누락")
+        yield final_step
+    except Exception:
+        # 스트림 시작 후에는 HTTP 상태 코드 대신 오류 이벤트로 실패 전달
+        logging.getLogger(__name__).exception("법률 질의응답 처리 실패")
+        yield {"stage": "error", "seconds": perf_counter() - started_at}
 
 
 @app.get("/", include_in_schema=False)
