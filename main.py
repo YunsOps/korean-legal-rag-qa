@@ -1,16 +1,17 @@
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-import gradio as gr
+import streamlit as st
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.responses import RedirectResponse
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 from app.rag_chain import build_answer_chain, context_chain
 from app.tracing import flush_traces, trace_config
-from app.ui import build_ui
 
 load_dotenv()
 
@@ -22,15 +23,16 @@ model = ChatOpenAI(
     temperature=0,
     max_tokens=256,
     max_retries=0,
+    # Qwen 채팅 템플릿에 전달할 사고 모드 비활성화 옵션
     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
 )
 
-# API와 화면에서 공유하는 검색·답변 생성 체인
+# 서비스 시작 시 한 번 구성해 모든 질문에서 재사용할 검색·답변 체인
 rag = context_chain | build_answer_chain(model)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_app: st.App):
     try:
         yield
     finally:
@@ -38,7 +40,10 @@ async def lifespan(app: FastAPI):
         flush_traces()
 
 
-app = FastAPI(title="한국어 법률 RAG", lifespan=lifespan)
+# 실행 폴더에 관계없이 main.py를 기준으로 Streamlit 화면 경로 결정
+ui = st.App(Path(__file__).resolve().parent / "app" / "ui.py", lifespan=lifespan)
+# FastAPI 서버와 함께 Streamlit 런타임을 시작하고 종료하도록 연결
+app = FastAPI(title="한국어 법률 RAG", lifespan=ui.lifespan())
 
 
 class AskRequest(BaseModel):
@@ -47,7 +52,7 @@ class AskRequest(BaseModel):
 
 
 def answer_question(question: str) -> dict:
-    """질문 한 건에 대한 RAG 실행 및 Langfuse 추적"""
+    """검색과 모델 호출을 하나의 Langfuse 트레이스로 기록하고 답변·근거 반환"""
     return rag.invoke(question.strip(), config=trace_config("legal-rag"))
 
 
@@ -56,8 +61,13 @@ def ask(request: AskRequest) -> dict:
     return answer_question(request.question)
 
 
-# 같은 질문 처리 함수를 사용하는 Gradio 화면을 /ui에 연결
-app = gr.mount_gradio_app(app, build_ui(answer_question), path="/ui")
+@app.get("/", include_in_schema=False)
+def home() -> RedirectResponse:
+    """서버 기본 주소에서 질의응답 화면으로 이동"""
+    return RedirectResponse("/ui/")
+
+
+app.mount("/ui", ui)
 
 
 if __name__ == "__main__":
