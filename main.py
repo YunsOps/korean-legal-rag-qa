@@ -1,5 +1,10 @@
 import os
 
+import uvicorn
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 
@@ -18,17 +23,36 @@ model = ChatOpenAI(
     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
 )
 
-question = "광역노후준비지원센터 지정신청을 할 때 필요한 서류는 무엇인가요?"
-
-# 질문 하나로 검색과 답변 생성을 실행하는 RAG 체인 구성
+# 서버 프로세스에서 공유하는 검색·답변 생성 체인
 rag = context_chain | build_answer_chain(model)
 
-try:
-    result = rag.invoke(question, config=trace_config("legal-rag"))
-    print(result["answer"])
 
-    # 모델에 전달한 지문의 파일명과 쪽수 출력
-    for rank, source in enumerate(result["sources"], start=1):
-        print(f"[{rank}] {source['source']} · {source['page']}쪽")
-finally:
-    flush_traces()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        yield
+    finally:
+        # 서버 종료 시 남은 Langfuse 기록 전송
+        flush_traces()
+
+
+app = FastAPI(title="한국어 법률 RAG", lifespan=lifespan)
+
+
+class AskRequest(BaseModel):
+    # 공백 이외의 문자가 하나 이상인 질문만 허용
+    question: str = Field(pattern=r"\S")
+
+
+def answer_question(question: str) -> dict:
+    """API와 Gradio에서 함께 사용할 질문 한 건의 RAG 실행"""
+    return rag.invoke(question.strip(), config=trace_config("legal-rag"))
+
+
+@app.post("/ask")
+def ask(request: AskRequest) -> dict:
+    return answer_question(request.question)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8001)
