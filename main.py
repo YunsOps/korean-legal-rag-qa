@@ -74,12 +74,21 @@ async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
     try:
         config = trace_config("legal-rag")
         final_step = None
+        token_usage = {}
         async for event in rag.astream_events(
             request.question.strip(),
             config=config,
             version="v2",
-            include_names=[retrieval_name, config["run_name"]],
+            include_names=[retrieval_name, model.get_name(), config["run_name"]],
         ):
+            if event["event"] == "on_chat_model_end":
+                # 문자열 변환 전에 모델 응답에서 실제로 제공된 토큰 수만 보관
+                usage = event["data"]["output"].response_metadata.get("token_usage") or {}
+                token_usage = {
+                    key: usage[key]
+                    for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                    if usage.get(key) is not None
+                }
             if event["name"] == retrieval_name and event["event"] == "on_chain_start":
                 started_at = perf_counter()
             if event["event"] != "on_chain_end":
@@ -95,7 +104,7 @@ async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
         # 체인의 종료 콜백까지 처리한 뒤 UI에 최종 응답 전달
         if final_step is None:
             raise RuntimeError("RAG 체인의 최종 응답 누락")
-        yield final_step
+        yield {**final_step, "token_usage": token_usage}
     except Exception:
         # 스트림 시작 후에는 HTTP 상태 코드 대신 오류 이벤트로 실패 전달
         logging.getLogger(__name__).exception("법률 질의응답 처리 실패")

@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from time import perf_counter
@@ -21,6 +22,37 @@ def read_step(lines: Iterator[str], expected: str) -> dict:
         label = "근거 검색" if expected == "retrieval" else "답변 생성"
         raise ValueError(f"{label} 단계에서 실패했어요 ({step['seconds']:.2f}초).")
     return step
+
+
+def show_answer_details(result: dict) -> None:
+    """답변 시간과 모델 토큰 사용량을 작은 한 줄로 표시"""
+    times = [
+        f"{label} {result[key]:.2f}초"
+        for key, label in (
+            ("elapsed_seconds", "전체"), ("retrieval_seconds", "검색"), ("generation_seconds", "생성")
+        )
+        if result.get(key) is not None
+    ]
+    usage = result.get("token_usage") or {}
+    token_text = "토큰 미제공"
+    if usage:
+        counts = []
+        for key, label in (("prompt_tokens", "입력"), ("completion_tokens", "출력"), ("total_tokens", "총")):
+            count = usage.get(key)
+            counts.append(f"{label} {count:,}" if count is not None else f"{label} 미제공")
+        token_text = "토큰 " + " · ".join(counts)
+    details = " | ".join(part for part in (" · ".join(times), token_text) if part)
+    # 모바일에서는 글자 간격을 줄이고, 긴 수치가 넘칠 때만 이 줄에 가로 스크롤 허용
+    st.html(f"""
+        <style>
+            .answer-details {{ margin: 0; font-size: .8rem; line-height: 1.5; opacity: .72;
+                white-space: nowrap; overflow-x: auto; font-variant-numeric: tabular-nums; }}
+            @media (max-width: 40rem) {{
+                .answer-details {{ font-size: .75rem; word-spacing: -.1rem; letter-spacing: -.01rem; }}
+            }}
+        </style>
+        <p class="answer-details">{details}</p>
+    """)
 
 
 # 입력 중에는 브라우저에서만 공백을 검사하고, 전송 시에만 Streamlit으로 질문 전달
@@ -74,6 +106,11 @@ question_input = st.components.v2.component(
     """,
 )
 
+# 브라우저 세션 안에서만 최근 질문과 당시의 답변·검색 근거 보관
+recent = st.session_state.setdefault("recent_questions", {})
+previous = st.session_state.get("result", {})
+if not recent and previous.get("question"):
+    recent[previous["question"]] = previous
 reset = st.sidebar.button("새 질문", width="stretch")
 if reset:
     st.session_state.pop("result", None)
@@ -110,34 +147,34 @@ if question:
                 lines = response.iter_lines()
                 retrieval = read_step(lines, "retrieval")
 
-            output.markdown(f"근거 검색 완료 · **{retrieval['seconds']:.2f}초**")
+            output.caption(f"근거 검색 완료 · {retrieval['seconds']:.2f}초")
             with st.spinner("답변 생성 중…", show_time=True):
                 generation = read_step(lines, "generation")
-            st.session_state["result"] = {
+            result = {
                 **generation["result"],
                 "question": question,
                 "retrieval_seconds": retrieval["seconds"],
                 "generation_seconds": generation["seconds"],
                 # 화면에서 요청을 시작해 최종 응답을 받을 때까지의 전체 시간
                 "elapsed_seconds": perf_counter() - started_at,
+                "token_usage": generation.get("token_usage"),
             }
+            st.session_state["result"] = result
+            # 같은 질문을 다시 보내면 최신 결과로 교체하고 최근 다섯 건 유지
+            recent.pop(question, None)
+            recent[question] = result
+            if len(recent) > 5:
+                del recent[next(iter(recent))]
     except (httpx.HTTPError, ValueError) as exc:
         output.error(f"답변을 가져오지 못했어요. {exc}")
 
 if "result" in st.session_state:
     result = st.session_state["result"]
     with output.container():
-        with st.container(border=True):
-            with st.container(horizontal=True, vertical_alignment="center"):
-                st.subheader("답변", width="content")
-                if "elapsed_seconds" in result:
-                    st.markdown(f"총 응답 시간 **{result['elapsed_seconds']:.2f}초**", width="content")
-            if "retrieval_seconds" in result:
-                st.markdown(
-                    f"근거 검색 **{result['retrieval_seconds']:.2f}초** · "
-                    f"답변 생성 **{result['generation_seconds']:.2f}초**"
-                )
+        with st.container(border=True, gap="xsmall"):
+            st.subheader("답변")
             st.markdown(result["answer"])
+            show_answer_details(result)
 
         sources = result["sources"]
         st.subheader(f"검색 근거 {len(sources)}건")
@@ -147,3 +184,15 @@ if "result" in st.session_state:
         for rank, chunk in enumerate(sources, start=1):
             with st.expander(f"근거 {rank} · **{chunk['page']}쪽** · {chunk['source']}"):
                 st.text(chunk["text"], width="stretch")
+
+with st.sidebar:
+    st.subheader("최근 질문")
+    if not recent:
+        st.caption("아직 보낸 질문이 없어요.")
+    for past_question in reversed(recent):
+        # 질문 속 링크나 강조 기호도 버튼에 일반 텍스트로 표시
+        label = re.sub(r"([\\`*_\[\]<>~$])", r"\\\1", " ".join(past_question.split()))
+        st.button(
+            label, key=f"recent:{past_question}", type="tertiary", width="stretch", wrap=False,
+            on_click=st.session_state.update, kwargs={"result": recent[past_question]},
+        )
