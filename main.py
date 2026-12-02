@@ -3,7 +3,7 @@ import os
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 
-from app.retrieval import LegalRetriever
+from app.rag_chain import build_answer_chain, context_chain
 from app.tracing import trace_config, flush_traces
 
 load_dotenv()
@@ -19,13 +19,16 @@ model = ChatOpenAI(
 )
 
 question = "광역노후준비지원센터 지정신청을 할 때 필요한 서류는 무엇인가요?"
-retriever = LegalRetriever(search_url=os.environ["RAG_SEARCH_URL"])
+
+# 질문 하나로 검색과 답변 생성을 실행하는 RAG 체인 구성
+rag = context_chain | build_answer_chain(model)
 
 try:
-    docs = retriever.invoke(question, config=trace_config("retrieval-check"))
+    result = rag.invoke(question, config=trace_config("legal-rag"))
+    print(result["answer"])
 
-    for rank, doc in enumerate(docs, start=1):
-        print(f"\n[{rank}] {doc.metadata['source']} · {doc.metadata['page']}쪽")
-        print(" ".join(doc.page_content.split())[:160])
+    # 모델에 전달한 지문의 파일명과 쪽수 출력
+    for rank, source in enumerate(result["sources"], start=1):
+        print(f"[{rank}] {source['source']} · {source['page']}쪽")
 finally:
     flush_traces()
