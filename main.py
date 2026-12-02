@@ -1,18 +1,20 @@
 import os
-
-import uvicorn
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
 
-from pydantic import BaseModel, Field
+import gradio as gr
+import uvicorn
 from dotenv import load_dotenv
+from fastapi import FastAPI
 from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
 
 from app.rag_chain import build_answer_chain, context_chain
-from app.tracing import trace_config, flush_traces
+from app.tracing import flush_traces, trace_config
+from app.ui import build_ui
 
 load_dotenv()
 
+# .env에 지정된 Hugging Face Endpoint와 모델 연결
 model = ChatOpenAI(
     model=os.environ["SERVICE_MODEL"],
     base_url=os.environ["HF_ENDPOINT_URL"].rstrip("/") + "/v1",
@@ -23,7 +25,7 @@ model = ChatOpenAI(
     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
 )
 
-# 서버 프로세스에서 공유하는 검색·답변 생성 체인
+# API와 화면에서 공유하는 검색·답변 생성 체인
 rag = context_chain | build_answer_chain(model)
 
 
@@ -45,13 +47,17 @@ class AskRequest(BaseModel):
 
 
 def answer_question(question: str) -> dict:
-    """API와 Gradio에서 함께 사용할 질문 한 건의 RAG 실행"""
+    """질문 한 건에 대한 RAG 실행 및 Langfuse 추적"""
     return rag.invoke(question.strip(), config=trace_config("legal-rag"))
 
 
 @app.post("/ask")
 def ask(request: AskRequest) -> dict:
     return answer_question(request.question)
+
+
+# 같은 질문 처리 함수를 사용하는 Gradio 화면을 /ui에 연결
+app = gr.mount_gradio_app(app, build_ui(answer_question), path="/ui")
 
 
 if __name__ == "__main__":
