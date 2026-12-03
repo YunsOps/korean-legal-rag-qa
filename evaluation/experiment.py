@@ -25,7 +25,8 @@ from langfuse import get_client
 from app.rag_chain import build_answer_chain, context_chain
 from app.tracing import flush_traces, trace_config
 from evaluation import judge, operations, retrieval, robustness
-from evaluation.data import LANGFUSE_DATASET, RESULTS_DIR, load_env, load_noised_questions, require_env
+from evaluation.data import (LANGFUSE_DATASET, RESULTS_DIR, check_noised_questions, load_env, noised_questions,
+                             require_env)
 
 # 문항마다 차례로 실행하는 평가 함수 (모든 모델에 같은 함수·설정)
 EVALUATORS = (retrieval.evaluate, judge.evaluate, robustness.evaluate, operations.evaluate)
@@ -77,16 +78,16 @@ def generate(question: str, answer_chain, label: str) -> dict:
     }
 
 
-def make_task(model: ChatOpenAI, label: str, paraphrases: dict[str, list[str]] | None = None):
-    """Experiment task: 문항 질문에 한 번 답하고, --robustness면 패러프레이즈 질문에도 한 번씩 답함"""
+def make_task(model: ChatOpenAI, label: str, with_paraphrases: bool = False):
+    """Experiment task: 문항 질문에 한 번 답하고, with_paraphrases면 문항의 noised_questions 3개에도 한 번씩 답함"""
     answer_chain = build_answer_chain(model)
 
     def task(*, item, **kwargs) -> dict:
         output = generate(item.input["question"], answer_chain, label)
-        if paraphrases is not None:
+        if with_paraphrases:
             output["paraphrases"] = [
                 {"question": q, "answer": generate(q, answer_chain, label)["answer"]}
-                for q in paraphrases.get(item.metadata.get("korag_id"), [])
+                for q in noised_questions(item)
             ]
         return output
 
@@ -134,7 +135,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", default=LANGFUSE_DATASET)
     parser.add_argument("--robustness", action=argparse.BooleanOptionalAction, default=True,
-                        help="패러프레이즈 질문 3개에도 답해 robustness(강건성) 채점 (생성 4배, 기본 켬, 끄려면 --no-robustness)")
+                        help="Dataset 문항의 noised_questions 3개에도 답해 robustness(강건성) 채점 "
+                             "(생성 4배, 기본 켬, 끄려면 --no-robustness)")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수의 문항만 (빠른 확인용)")
     args = parser.parse_args()
 
@@ -146,7 +148,8 @@ def main():
     dataset = get_client().get_dataset(args.dataset)
     if args.limit:
         dataset.items = dataset.items[: args.limit]
-    paraphrases = load_noised_questions() if args.robustness else None
+    if args.robustness:
+        check_noised_questions(dataset.items)  # 생성 전에 모든 문항을 점검해 첫 문제에서 멈춤
     run_name = f"{model_id}-{datetime.now():%Y%m%d-%H%M%S}"
 
     try:
@@ -154,7 +157,7 @@ def main():
             name=model_id,  # Experiment 이름 = 모델 이름
             run_name=run_name,
             description=f"{model_id} · 판정 모델 {judge.model_name()}",
-            task=make_task(build_model(model_id, base_url), model_id, paraphrases),
+            task=make_task(build_model(model_id, base_url), model_id, args.robustness),
             evaluators=[grade_answer],
             run_evaluators=[operations.summarize_run, robustness.summarize_run],
             max_concurrency=1,  # 한 문항씩 차례로

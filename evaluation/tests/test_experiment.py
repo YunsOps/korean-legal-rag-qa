@@ -18,9 +18,16 @@ from evaluation import experiment, judge, operations, retrieval, robustness
 from evaluation.tests.fakes import FakeChat, FakeRetriever, no_tracing
 
 
-def dataset_item(korag_id="000492"):
+NOISED = ["기한이 언제까지인가요?", "며칠 안에 신고하나요?", "신고 기간은?"]
+
+
+def dataset_item(korag_id="000492", noised=NOISED):
+    """Langfuse Dataset 문항 모양: 패러프레이즈 질문은 input의 noised_questions (noised=None이면 키 없음)"""
+    question = {"question": "신고 기한은?"}
+    if noised is not None:
+        question["noised_questions"] = noised
     return SimpleNamespace(
-        input={"question": "신고 기한은?"},
+        input=question,
         expected_output="신고 기한은 30일입니다.",
         metadata={"source": "법.pdf", "pages": [3], "korag_id": korag_id, "reference_context": "신고는 30일 이내에 하여야 한다."},
     )
@@ -59,12 +66,16 @@ class GenerateTest(unittest.TestCase):
         output = experiment.generate("신고 기한은?", build_answer_chain(FakeChat(usage=None)), "base")
         self.assertEqual(output["tokens"], {"input": None, "output": None})
 
-    def test_task_answers_each_paraphrase_once(self):
-        noised = {"000492": ["기한이 언제까지인가요?", "며칠 안에 신고하나요?", "신고 기간은?"]}
-        output = experiment.make_task(FakeChat(), "base", noised)(item=dataset_item())
-        self.assertEqual([p["question"] for p in output["paraphrases"]], noised["000492"])
-        self.assertEqual(len(self.retriever.queries), 4)  # 원 질문 1 + 패러프레이즈 3
-        self.assertNotIn("paraphrases", experiment.make_task(FakeChat(), "base")(item=dataset_item()))
+    def test_task_answers_each_dataset_paraphrase_once(self):
+        """패러프레이즈 질문은 Langfuse Dataset 문항의 noised_questions에서 읽어 한 번씩 답함"""
+        output = experiment.make_task(FakeChat(), "base", with_paraphrases=True)(item=dataset_item())
+        self.assertEqual([p["question"] for p in output["paraphrases"]], NOISED)
+        self.assertEqual(self.retriever.queries, ["신고 기한은?", *NOISED])  # 원 질문 1 + 패러프레이즈 3
+
+    def test_task_without_robustness_ignores_paraphrases(self):
+        output = experiment.make_task(FakeChat(), "base")(item=dataset_item(noised=None))
+        self.assertNotIn("paraphrases", output)
+        self.assertEqual(len(self.retriever.queries), 1)
 
 
 class GradeAnswerTest(unittest.TestCase):
@@ -145,6 +156,25 @@ class MainTest(unittest.TestCase):
         self.assertEqual((run["metadata"]["model"], run["metadata"]["endpoint"]), ("team01-sft", "hf.invalid"))
         self.assertEqual(len(dataset.items), 1)  # --limit 1
         self.assertEqual(write_csv.call_args.args[1].name, f"{run['run_name']}.csv")
+        self.assertEqual(run["metadata"]["robustness"], "true")  # 강건성 기본 켬
+
+    def test_stops_before_generation_when_an_item_lacks_noised_questions(self):
+        """robustness 실행 전 점검: noised_questions가 없는 문항이 있으면 Experiment를 시작하지 않고 그 문항을 알림"""
+        runs = []
+        dataset = SimpleNamespace(items=[dataset_item("000492"), dataset_item("000605", noised=None)])
+        dataset.run_experiment = lambda **kwargs: runs.append(kwargs)
+        env = {"SERVICE_MODEL": "team01-sft", "HF_ENDPOINT_URL": "https://hf.invalid", "HF_TOKEN": "test-token",
+               "LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk", "LANGFUSE_BASE_URL": "http://langfuse.invalid",
+               "RAG_SEARCH_URL": "http://search.invalid"}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch("sys.argv", ["experiment"]),
+            mock.patch.object(experiment, "load_env"),
+            mock.patch.object(experiment, "get_client", return_value=SimpleNamespace(get_dataset=lambda name: dataset)),
+            self.assertRaisesRegex(RuntimeError, "000605.*noised_questions"),
+        ):
+            experiment.main()
+        self.assertEqual(runs, [])
 
 
 if __name__ == "__main__":

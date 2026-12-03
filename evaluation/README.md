@@ -26,7 +26,7 @@
 - LLM 판정 점수는 0~1이고, 채점 이유가 점수 설명(comment)에 붙음
 - 그 밖의 파일
   - `metrics.py`: LLM 없는 지표 계산
-  - `data.py`: `.env`와 패러프레이즈 로딩
+  - `data.py`: `.env` 로딩, Dataset 문항의 `noised_questions`(패러프레이즈 질문 3개) 읽기·점검
   - `loss.py`: ① Validation Loss (학습 노트북용)
 
 ## 실행
@@ -39,7 +39,8 @@ uv run python -m evaluation.experiment
   - `SERVICE_MODEL`은 `HF_ENDPOINT_URL`의 엔드포인트(vLLM)가 서빙하는 이름이어야 함
   - Experiment 이름은 모델 이름, 실행 이름과 CSV 파일 이름은 `<모델 이름>-<시각>`
   - 다른 모델을 평가할 때는 `.env`의 `SERVICE_MODEL`만 바꿔서 다시 실행 (예: `team01-sft`). 다른 엔드포인트에 있는 모델이면 `HF_ENDPOINT_URL`도 바꿈
-- robustness(강건성)는 기본으로 켜짐: 패러프레이즈 질문 3개에도 답해 채점 (생성 요청 4배, `data/raw/qa` 필요). 끄려면 `--no-robustness`
+- robustness(강건성)는 기본으로 켜짐: Langfuse Dataset 문항의 `noised_questions`(패러프레이즈 질문 3개, input 또는 metadata)에도 답해 채점 (생성 요청 4배). 끄려면 `--no-robustness`
+  - 실행 전에 모든 문항을 점검해, `noised_questions`가 없거나 질문 3개가 아닌 문항이 있으면 생성 전에 그 문항 id로 멈춤
 - `--limit N`: 앞의 N문항만 (빠른 확인용)
 - 비교: Langfuse > Datasets > `korag-law-final-eval`에서 실행들을 골라 Compare
 
