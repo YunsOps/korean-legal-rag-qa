@@ -10,10 +10,18 @@ from langchain_core.runnables import Runnable, RunnableParallel, chain
 from app.retrieval import LegalRetriever
 
 _retriever = LegalRetriever()
-# 모델을 교체해도 질문과 지문이 같은 형식으로 전달되도록 프롬프트를 공유함.
+
+# 팀 공통 학습·평가 코드와 동일한 지시문 및 구분자를 사용함.
+INSTR = (
+    "다음 지문만 근거로 질문에 답하세요.\n\n"
+    "[지문]\n{context}\n\n"
+    "[질문]\n{question}"
+)
+
+# 학습 시 메시지 구성을 재현하도록 지시문·지문·질문을 한 메시지에 배치함.
+# LangChain의 human 역할은 모델 API 호출 시 user 역할로 전달됨.
 _prompt = ChatPromptTemplate.from_messages([
-    ("system", "제공된 지문에 근거해 한국어로 답하세요. 필요한 근거가 부족하면 그 점을 밝히세요."),
-    ("human", "근거 지문\n{context}\n\n질문\n{question}"),
+    ("human", INSTR),
 ])
 
 
