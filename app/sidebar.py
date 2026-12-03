@@ -2,6 +2,7 @@
 
 import os
 from datetime import datetime
+from html import escape
 from urllib.parse import urljoin
 
 import httpx
@@ -10,7 +11,7 @@ import streamlit as st
 
 def record_endpoint_status(status: str) -> None:
     """마지막으로 관측한 결과와 시각을 현재 화면 세션에 보관"""
-    st.session_state["endpoint_observation"] = f"{status} · {datetime.now():%m/%d %H:%M}"
+    st.session_state["model_observation"] = (status, datetime.now().strftime("%m/%d %H:%M"))
 
 
 def _check_endpoint() -> str:
@@ -50,28 +51,44 @@ def _load_documents(search_url: str) -> list[str]:
 
 
 def show_service_info() -> None:
-    """설정된 모델, 마지막 Endpoint 응답, 실제 검색 가능한 PDF 목록 표시"""
-    st.subheader("HF Endpoint")
-    st.text(os.getenv("SERVICE_MODEL") or "모델 미설정", width="stretch")
-    observation = st.empty()
-    # 유휴 GPU를 주기적으로 깨우지 않도록 명시적인 요청에만 상태 경로 조회
-    if st.button("상태 확인", type="tertiary", help="유휴 상태인 Endpoint는 조회 시 기동될 수 있습니다."):
-        with st.spinner("상태 확인 중…"):
-            record_endpoint_status(_check_endpoint())
-    observation.caption(f"서비스 상태 · {st.session_state.get('endpoint_observation', '확인 전')}")
+    """첫 접속 시 확인한 모델 상태와 검색 가능한 법률 문서 목록 표시"""
+    with st.container(gap="xsmall"):
+        st.subheader("모델 상태")
+        st.text(os.getenv("SERVICE_MODEL") or "모델 미설정", width="stretch")
+        # 세션의 첫 화면에서만 상태 조회, 이후 답변 성공 시 실제 응답으로 갱신
+        if "model_observation" not in st.session_state:
+            with st.spinner("모델 상태 확인 중…"):
+                record_endpoint_status(_check_endpoint())
+        status, checked_at = st.session_state["model_observation"]
+        with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+            st.badge(f"● {status}", color="blue" if status == "정상 응답" else "red")
+            st.caption(f"{checked_at} 확인", width="content")
 
-    st.divider()
-    st.subheader("RAG 문서")
     try:
         documents = _load_documents(os.getenv("RAG_SEARCH_URL", ""))
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        st.caption("검색 서버에서 문서 목록을 불러올 수 없습니다.")
+        st.caption("검색 문서 목록을 불러올 수 없습니다.")
         return
 
     if not documents:
-        st.caption("색인된 문서 0개")
+        st.caption("검색 문서 0개")
         return
-    with st.expander(f"색인된 문서 {len(documents):,}개"):
-        # 긴 목록은 사이드바 안에서 스크롤하고 파일명은 마크다운 해석 없이 표시
-        with st.container(height=240, border=False):
-            st.text("\n\n".join(documents), width="stretch")
+    with st.expander(f"**검색 문서** · {len(documents):,}개"):
+        items = []
+        for name in documents:
+            # 목록에서는 법령명을 읽기 쉽게 표시하고 툴팁에는 정확한 원본 파일명 보존
+            title = name[:-4] if name.lower().endswith(".pdf") else name
+            title = " ".join(title.replace("_", " ").split()) or name
+            items.append(f'<li title="{escape(name)}">{escape(title)}</li>')
+
+        # 테마에 맞춘 구분선과 한글 어절 단위 줄바꿈, 키보드로도 스크롤 가능한 목록
+        st.html(f"""
+            <style>
+                ul.rag-documents[role="list"] {{ margin: 0; padding: 0 .35rem 0 0; list-style: none;
+                    max-height: min(18rem, 45vh); overflow-y: auto; scrollbar-width: thin; }}
+                ul.rag-documents > li {{ margin: 0; padding: .45rem 0; font-size: .875rem;
+                    font-weight: 400; line-height: 1.5; word-break: keep-all; overflow-wrap: anywhere; }}
+                ul.rag-documents > li + li {{ border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); }}
+            </style>
+            <ul class="rag-documents" role="list" aria-label="검색 문서 목록" tabindex="0">{''.join(items)}</ul>
+        """)
