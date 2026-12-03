@@ -12,4 +12,6 @@ __pycache__/
 
 # 데이터
 *.parquet
-/data/processed
+/data/processed/*
+/data/raw/
+/evaluation/results/
