@@ -24,7 +24,7 @@ model = ChatOpenAI(
     base_url=os.environ["HF_ENDPOINT_URL"].rstrip("/") + "/v1",
     api_key=os.environ["HF_TOKEN"],
     temperature=0,
-    max_tokens=512,
+    max_tokens=1024,
     max_retries=0,
     # 단계 알림은 서비스에서 전송하고 HF Endpoint에는 기존 방식으로 완성된 답변 요청
     disable_streaming=True,

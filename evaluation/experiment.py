@@ -38,7 +38,7 @@ def build_model(model_id: str, base_url: str) -> ChatOpenAI:
         base_url=base_url.rstrip("/") + "/v1",
         api_key=os.environ["HF_TOKEN"],
         temperature=0,
-        max_tokens=512,
+        max_tokens=1024,
         max_retries=2,
         stream_usage=True,
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
