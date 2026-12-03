@@ -1,11 +1,12 @@
 import json
-import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from time import perf_counter
 
 import httpx
 import streamlit as st
+
+from app.sidebar import record_endpoint_status, show_service_info
 
 st.set_page_config(page_title="법률 문서 질의응답", initial_sidebar_state="auto")
 
@@ -106,11 +107,6 @@ question_input = st.components.v2.component(
     """,
 )
 
-# 브라우저 세션 안에서만 최근 질문과 당시의 답변·검색 근거 보관
-recent = st.session_state.setdefault("recent_questions", {})
-previous = st.session_state.get("result", {})
-if not recent and previous.get("question"):
-    recent[previous["question"]] = previous
 reset = st.sidebar.button("새 질문", width="stretch")
 if reset:
     st.session_state.pop("result", None)
@@ -160,11 +156,8 @@ if question:
                 "token_usage": generation.get("token_usage"),
             }
             st.session_state["result"] = result
-            # 같은 질문을 다시 보내면 최신 결과로 교체하고 최근 다섯 건 유지
-            recent.pop(question, None)
-            recent[question] = result
-            if len(recent) > 5:
-                del recent[next(iter(recent))]
+            # 실제 모델 응답으로도 상태를 갱신해 추가 상태 요청 생략
+            record_endpoint_status("정상 응답")
     except (httpx.HTTPError, ValueError) as exc:
         output.error(f"답변을 가져오지 못했어요. {exc}")
 
@@ -186,13 +179,4 @@ if "result" in st.session_state:
                 st.text(chunk["text"], width="stretch")
 
 with st.sidebar:
-    st.subheader("최근 질문")
-    if not recent:
-        st.caption("아직 보낸 질문이 없어요.")
-    for past_question in reversed(recent):
-        # 질문 속 링크나 강조 기호도 버튼에 일반 텍스트로 표시
-        label = re.sub(r"([\\`*_\[\]<>~$])", r"\\\1", " ".join(past_question.split()))
-        st.button(
-            label, key=f"recent:{past_question}", type="tertiary", width="stretch", wrap=False,
-            on_click=st.session_state.update, kwargs={"result": recent[past_question]},
-        )
+    show_service_info()

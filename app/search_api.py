@@ -1,4 +1,4 @@
-"""질문 임베딩 및 청크 검색을 POST /search로 제공"""
+"""법률 청크 검색과 색인된 원본 문서 목록 제공"""
 
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ from sentence_transformers import SentenceTransformer
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 app = FastAPI()
+COLLECTION = "korean_legal_chunks"
 
 # 임베딩 모델 초기 로딩
 encoder = SentenceTransformer("Qwen/Qwen3-Embedding-0.6B")
@@ -35,6 +36,25 @@ class SearchChunk(BaseModel):
     chunk_index: int
 
 
+@app.get("/documents")
+def indexed_documents() -> list[str]:
+    """검색에 사용하는 컬렉션에서 중복을 제거한 원본 PDF 파일명 반환"""
+    sources: set[str] = set()
+    offset = None
+    while True:
+        # 본문과 벡터를 제외하고 파일명만 조회하며 마지막 페이지까지 순회
+        points, offset = qdrant.scroll(
+            collection_name=COLLECTION, offset=offset, limit=512,
+            with_payload=["source"], with_vectors=False,
+        )
+        for point in points:
+            source = (point.payload or {}).get("source")
+            if isinstance(source, str) and source.strip():
+                sources.add(source)
+        if offset is None:
+            return sorted(sources)
+
+
 @app.post("/search", response_model=list[SearchChunk])
 def search(request: SearchRequest):
     """질문을 임베딩하고 Qdrant의 유사도 순서대로 청크를 반환"""
@@ -46,7 +66,7 @@ def search(request: SearchRequest):
 
     # 서비스와 생성 평가에 전달할 지문 수를 검색 단계에서 결정
     result = qdrant.query_points(
-        collection_name="korean_legal_chunks",
+        collection_name=COLLECTION,
         query=vector.tolist(),
         limit=3,
         with_payload=["text", "source", "page", "chunk_index"],
