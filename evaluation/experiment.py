@@ -133,8 +133,8 @@ def write_csv(result, path) -> None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", default=LANGFUSE_DATASET)
-    parser.add_argument("--robustness", action="store_true",
-                        help="패러프레이즈 질문 3개에도 답해 robustness(강건성) 채점 (생성 4배)")
+    parser.add_argument("--robustness", action=argparse.BooleanOptionalAction, default=True,
+                        help="패러프레이즈 질문 3개에도 답해 robustness(강건성) 채점 (생성 4배, 기본 켬, 끄려면 --no-robustness)")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수의 문항만 (빠른 확인용)")
     args = parser.parse_args()
 
