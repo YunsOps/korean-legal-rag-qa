@@ -67,10 +67,6 @@ def show_answer_details(result: dict) -> None:
         value = metrics.get(key)
         memory.append(f"{label} {value:,.1f} MiB" if value is not None else f"{label} 미제공")
     st.caption(" · ".join(memory))
-    with st.expander("측정 기준"):
-        st.caption("TTFT: 화면 처리 코드에서 서비스 요청 직전부터 공백이 아닌 첫 답변 조각을 받을 때까지의 시간입니다. 검색·통신 시간이 포함됩니다.")
-        st.caption("GPU 전체 최대: 서버가 생성 중 약 50ms 간격으로 관측한 GPU 전체 메모리 사용량의 최댓값입니다.")
-        st.caption("요청 추가 할당 최대: 요청 직전 대비 PyTorch GPU 메모리 할당량의 최대 증가분입니다. 두 메모리 값은 합산하지 않습니다.")
 
 
 # 입력 중에는 브라우저에서만 공백을 검사하고, 전송 시에만 Streamlit으로 질문 전달
