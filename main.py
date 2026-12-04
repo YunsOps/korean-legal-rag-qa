@@ -18,8 +18,20 @@ from app.tracing import flush_traces, trace_config
 
 load_dotenv()
 
+
+class EndpointChatOpenAI(ChatOpenAI):
+    """HF 서버가 마지막 스트림 조각에 추가한 메모리 측정값 보존"""
+
+    def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
+        # 기본 변환에서 제외되는 metrics만 메타데이터에 추가하고 기존 본문·토큰 처리 유지
+        result = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
+        if result is not None and isinstance(chunk.get("metrics"), dict):
+            result.message.response_metadata["metrics"] = chunk["metrics"]
+        return result
+
+
 # .env에 지정된 Hugging Face Endpoint와 모델 연결
-model = ChatOpenAI(
+model = EndpointChatOpenAI(
     model=os.environ["SERVICE_MODEL"],
     base_url=os.environ["HF_ENDPOINT_URL"].rstrip("/") + "/v1",
     api_key=os.environ["HF_TOKEN"],
@@ -75,6 +87,7 @@ async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
         config = trace_config("legal-rag")
         final_step = None
         token_usage = {}
+        metrics = {}
         async for event in rag.astream_events(
             request.question.strip(),
             config=config,
@@ -89,6 +102,13 @@ async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
             if event["event"] == "on_chat_model_end":
                 # 문자열 변환 전에 모델 응답에서 실제로 제공된 토큰 수만 보관
                 message = event["data"]["output"]
+                # 두 메모리 지표를 합산하지 않고 서버가 제공한 MiB 값 그대로 전달
+                metrics = {
+                    key: value
+                    for key, value in (message.response_metadata.get("metrics") or {}).items()
+                    if key in ("gpu_memory_peak_mib", "torch_extra_peak_mib")
+                    and isinstance(value, (int, float))
+                }
                 usage = message.response_metadata.get("token_usage") or {}
                 # 스트리밍 응답의 LangChain 표준 사용량을 기존 화면 필드에 대응
                 if message.usage_metadata:
@@ -117,7 +137,7 @@ async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
         # 체인의 종료 콜백까지 처리한 뒤 UI에 최종 응답 전달
         if final_step is None:
             raise RuntimeError("RAG 체인의 최종 응답 누락")
-        yield {**final_step, "token_usage": token_usage}
+        yield {**final_step, "token_usage": token_usage, "metrics": metrics}
     except Exception:
         # 스트림 시작 후에는 HTTP 상태 코드 대신 오류 이벤트로 실패 전달
         logging.getLogger(__name__).exception("법률 질의응답 처리 실패")

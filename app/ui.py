@@ -27,7 +27,7 @@ def read_step(lines: Iterator[str], expected: str) -> dict:
 
 
 def show_answer_details(result: dict) -> None:
-    """답변 시간과 모델 토큰 사용량을 작은 한 줄로 표시"""
+    """답변 시간·TTFT·토큰 수와 서버의 메모리 측정값 표시"""
     times = [
         f"{label} {result[key]:.2f}초"
         for key, label in (
@@ -35,6 +35,8 @@ def show_answer_details(result: dict) -> None:
         )
         if result.get(key) is not None
     ]
+    ttft = result.get("ttft_ms")
+    times.insert(0, f"TTFT {ttft:,.0f}ms" if ttft is not None else "TTFT 미제공")
     usage = result.get("token_usage") or {}
     token_text = "토큰 미제공"
     if usage:
@@ -55,6 +57,20 @@ def show_answer_details(result: dict) -> None:
         </style>
         <p class="answer-details">{details}</p>
     """)
+    # GPU 전체 관측 최대값과 요청 중 PyTorch 추가 할당량을 별도 지표로 표시
+    metrics = result.get("metrics") or {}
+    memory = []
+    for key, label in (
+        ("gpu_memory_peak_mib", "GPU 전체 최대"),
+        ("torch_extra_peak_mib", "요청 추가 할당 최대"),
+    ):
+        value = metrics.get(key)
+        memory.append(f"{label} {value:,.1f} MiB" if value is not None else f"{label} 미제공")
+    st.caption(" · ".join(memory))
+    with st.expander("측정 기준"):
+        st.caption("TTFT: 화면 처리 코드에서 서비스 요청 직전부터 공백이 아닌 첫 답변 조각을 받을 때까지의 시간입니다. 검색·통신 시간이 포함됩니다.")
+        st.caption("GPU 전체 최대: 서버가 생성 중 약 50ms 간격으로 관측한 GPU 전체 메모리 사용량의 최댓값입니다.")
+        st.caption("요청 추가 할당 최대: 요청 직전 대비 PyTorch GPU 메모리 할당량의 최대 증가분입니다. 두 메모리 값은 합산하지 않습니다.")
 
 
 # 입력 중에는 브라우저에서만 공백을 검사하고, 전송 시에만 Streamlit으로 질문 전달
@@ -132,6 +148,9 @@ if question:
         # 두 단계가 같은 HTTP 연결을 사용하도록 최종 응답까지 스트림 유지
         with ExitStack() as stack:
             with st.spinner("근거 검색 중…", show_time=True):
+                # TTFT 시작점: 서비스 HTTP 요청 직전, 종료점: 공백 이외의 첫 답변 조각 수신
+                request_started_at = perf_counter()
+                first_answer_at = None
                 response = stack.enter_context(
                     httpx.stream(
                         "POST",
@@ -151,6 +170,8 @@ if question:
                     generation = read_step(lines, "generation")
                     if generation["stage"] == "generation":
                         break
+                    if first_answer_at is None and generation["text"].strip():
+                        first_answer_at = perf_counter()
                     # 수신한 본문 조각을 누적해 생성 중인 답변을 즉시 표시
                     answer_parts.append(generation["text"])
                     output.markdown("".join(answer_parts))
@@ -161,7 +182,9 @@ if question:
                 "generation_seconds": generation["seconds"],
                 # 화면에서 요청을 시작해 최종 응답을 받을 때까지의 전체 시간
                 "elapsed_seconds": perf_counter() - started_at,
+                "ttft_ms": (first_answer_at - request_started_at) * 1000 if first_answer_at is not None else None,
                 "token_usage": generation.get("token_usage"),
+                "metrics": generation.get("metrics"),
             }
             st.session_state["result"] = result
             # 실제 모델 응답으로도 상태를 갱신해 추가 상태 요청 생략
