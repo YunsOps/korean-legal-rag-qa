@@ -38,6 +38,7 @@ class FakeChat(BaseChatModel):
     reply: str = "30일 이내에 신고해야 합니다."
     usage: dict | None = Field(default_factory=lambda: {"input_tokens": 120, "output_tokens": 9, "total_tokens": 129})
     seen: list = Field(default_factory=list)
+    metrics: dict | None = None  # 서빙 서버가 마지막 조각에 싣는 VRAM 지표 흉내 (None이면 보내지 않음)
 
     @property
     def _llm_type(self) -> str:
@@ -57,8 +58,9 @@ class FakeChat(BaseChatModel):
             if run_manager:
                 run_manager.on_llm_new_token(text, chunk=chunk)
             yield chunk
-        if self.usage:
-            yield ChatGenerationChunk(message=AIMessageChunk(content="", usage_metadata=self.usage))
+        if self.usage or self.metrics:
+            meta = {"metrics": dict(self.metrics)} if self.metrics else {}
+            yield ChatGenerationChunk(message=AIMessageChunk(content="", usage_metadata=self.usage, response_metadata=meta))
 
 
 def no_tracing(name: str) -> dict:

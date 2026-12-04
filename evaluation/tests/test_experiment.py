@@ -81,6 +81,26 @@ class GenerateTest(unittest.TestCase):
     def test_missing_usage_is_none(self):
         output = experiment.generate("신고 기한은?", build_answer_chain(FakeChat(usage=None)), "base")
         self.assertEqual(output["tokens"], {"input": None, "output": None})
+        self.assertEqual(output["memory"], {"gpu_memory_peak_mib": None, "torch_extra_peak_mib": None})
+
+    def test_vram_from_serving_server_reaches_scores(self):
+        """서빙 서버가 마지막 조각에 준 VRAM 지표가 답변 체인을 거쳐 generate 결과와 운영 점수(CSV 열)까지 옴"""
+        model = FakeChat(metrics={"gpu_memory_peak_mib": 30512, "torch_extra_peak_mib": 412, "other": 7})
+        output = experiment.generate("신고 기한은?", build_answer_chain(model), "base")
+        self.assertEqual(output["memory"], {"gpu_memory_peak_mib": 30512.0, "torch_extra_peak_mib": 412.0})
+        scores = {e.name: e.value for e in operations.evaluate(output)}
+        self.assertEqual((scores["gpu_memory_peak_mib"], scores["torch_extra_peak_mib"]), (30512.0, 412.0))
+
+    def test_paraphrase_answers_keep_vram(self):
+        model = FakeChat(metrics={"gpu_memory_peak_mib": 30000, "torch_extra_peak_mib": 300})
+        output = experiment.make_task(model, "base", with_paraphrases=True)(item=dataset_item())
+        self.assertEqual([p["memory"]["gpu_memory_peak_mib"] for p in output["paraphrases"]], [30000.0] * 3)
+
+    def test_build_model_keeps_endpoint_metrics(self):
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "test-token"}):
+            model = experiment.build_model("team01-sft", "https://hf.invalid/")
+        self.assertIsInstance(model, operations.EndpointChatOpenAI)
+        self.assertEqual((model.max_tokens, model.temperature, model.openai_api_base), (1024, 0, "https://hf.invalid/v1"))
 
     def test_task_answers_each_dataset_paraphrase_once(self):
         """패러프레이즈 질문은 Langfuse Dataset 문항의 noised_questions에서 읽어 한 번씩 답함"""
@@ -151,12 +171,17 @@ ENV = {"SERVICE_MODEL": "team01-sft", "HF_ENDPOINT_URL": "https://hf.invalid", "
 
 
 class MainTest(unittest.TestCase):
-    def run_main(self, argv, items=None, retriever=None):
-        """main()을 가짜 Langfuse·검색기로 실행: (run_experiment 인자 목록, 요청한 Dataset 이름, 검색기, write_csv mock)"""
+    def run_main(self, argv, items=None, retriever=None, model=None):
+        """main()을 가짜 Langfuse·검색기·모델로 실행: (run_experiment 인자 목록, 요청한 Dataset 이름, 검색기, write_csv mock)"""
         runs, asked = [], []
+        self.runs = runs  # main()이 오류로 멈춰도 실험이 시작됐는지 볼 수 있게
         dataset = SimpleNamespace(items=items if items is not None else [dataset_item("000492"), dataset_item("000605")])
-        dataset.run_experiment = lambda **kwargs: runs.append(kwargs) or SimpleNamespace(item_results=[], format=str)
+        # 실험이 시작될 때까지 모델이 받은 요청 수를 함께 기록 (워밍업이 실험보다 먼저인지 확인용)
+        self.model = model if model is not None else FakeChat()
+        dataset.run_experiment = lambda **kwargs: runs.append({**kwargs, "calls_before": len(self.model.seen)}) or SimpleNamespace(
+            item_results=[], format=str)
         retriever = retriever or FakeRetriever()
+        self.retriever = retriever
         with (
             mock.patch.dict(os.environ, ENV),
             mock.patch("sys.argv", ["experiment", *argv]),
@@ -164,11 +189,13 @@ class MainTest(unittest.TestCase):
             mock.patch.object(experiment, "get_client",
                               return_value=SimpleNamespace(get_dataset=lambda name: asked.append(name) or dataset)),
             mock.patch.object(rag_chain, "_retriever", retriever),
+            mock.patch.object(experiment, "build_model", return_value=self.model),
             mock.patch.object(experiment, "write_csv") as write_csv,
             mock.patch.object(experiment, "flush_traces"),
             mock.patch.object(judge, "model_name", return_value="judge-model"),
-            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stdout(io.StringIO()) as out,
         ):
+            self.printed = out  # 오류로 멈춰도 출력을 볼 수 있게
             experiment.main()
         return runs, asked, dataset, write_csv
 
@@ -215,6 +242,56 @@ class MainTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "app/search_api.py"):
             self.run_main(["--dataset", "final-eval"], retriever=retriever)
         self.assertEqual(len(retriever.queries), 1)  # 점검용 검색 1회뿐
+        self.assertEqual(self.model.seen, [])  # 워밍업 생성도 하지 않음
+
+    def test_warms_up_with_test_question_before_experiment(self):
+        """실험 전에 Dataset에 없는 시험 질문을 검색·생성해 GPU를 데우고, 걸린 시간을 메타데이터에 남김"""
+        (run,), _, dataset, _ = self.run_main(["--dataset", "final-eval"])
+        self.assertEqual(self.retriever.queries, [dataset.items[0].input["question"], experiment.WARMUP_QUESTION])
+        self.assertEqual(run["calls_before"], 1)  # 실험 시작 전 모델 요청은 워밍업 1회
+        self.assertIn(experiment.WARMUP_QUESTION, self.model.seen[0][0].content)
+        self.assertNotIn(experiment.WARMUP_QUESTION, [item.input["question"] for item in dataset.items])
+        self.assertGreaterEqual(float(run["metadata"]["warmup_s"]), 0)
+
+    def test_warmup_limits_output_tokens(self):
+        """워밍업은 짧은 답이면 충분해 max_tokens를 WARMUP_MAX_TOKENS로 줄여 보냄 (평가 생성은 그대로)"""
+        sent = []
+        original = FakeChat._stream
+
+        def record(model, messages, stop=None, run_manager=None, **kwargs):
+            sent.append(kwargs.get("max_tokens"))
+            return original(model, messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        with mock.patch.object(FakeChat, "_stream", record):
+            self.run_main(["--dataset", "final-eval"])
+        self.assertEqual(sent, [experiment.WARMUP_MAX_TOKENS])
+
+    def test_warmup_records_vram_baseline(self):
+        """워밍업 응답의 VRAM 지표를 실행 메타데이터에 남기고, 지표가 있으면 경고하지 않음"""
+        model = FakeChat(metrics={"gpu_memory_peak_mib": 30512.4, "torch_extra_peak_mib": 96})
+        (run,), _, _, _ = self.run_main(["--dataset", "final-eval"], model=model)
+        self.assertEqual((run["metadata"]["warmup_gpu_memory_peak_mib"], run["metadata"]["warmup_torch_extra_peak_mib"]),
+                         ("30512", "96"))
+        self.assertNotIn("VRAM 지표", self.printed.getvalue())
+
+    def test_warns_but_runs_when_endpoint_sends_no_vram(self):
+        """엔드포인트가 metrics를 주지 않으면 실험은 하되, 시작할 때 VRAM을 기록하지 못한다고 알림"""
+        (run,), _, _, _ = self.run_main(["--dataset", "final-eval"])
+        self.assertIn("VRAM 지표(metrics)가 없어", self.printed.getvalue())
+        self.assertEqual(run["metadata"]["warmup_gpu_memory_peak_mib"], "")
+
+    def test_stops_before_experiment_when_warmup_fails(self):
+        """워밍업 생성이 실패하거나 빈 답이면 Experiment를 시작하지 않고 오류 하나로 멈춤"""
+
+        class BrokenChat(FakeChat):
+            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+                raise ConnectionError("503")
+
+        for model, message in ((BrokenChat(), "워밍업 질문 생성에 실패.*ConnectionError"), (FakeChat(reply=""), "빈 답변")):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.run_main(["--dataset", "final-eval"], model=model)
+                self.assertEqual(self.runs, [])  # Experiment를 시작하지 않음
 
 
 if __name__ == "__main__":

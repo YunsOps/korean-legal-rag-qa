@@ -7,6 +7,7 @@
 강건성(robustness) 채점은 Dataset에 따라 고정: final-eval은 안 함, final-noised·dev-noised는 함.
 평가할 모델은 .env의 SERVICE_MODEL(HF_ENDPOINT_URL이 서빙하는 이름). 다른 모델은 .env에서 이름만 바꿔 다시 실행.
 문항을 한 개씩 차례로 처리함.
+0. 워밍업(warm_up): 평가 전에 Dataset에 없는 시험 질문 하나를 같은 경로로 생성해 엔드포인트 GPU를 데움 (기록·채점 안 함)
 1. 답변 생성(generate): 서비스와 같은 context_chain이 검색 API를 한 번 불러 기본 5개 청크(원문·순서·출처)를 만들고
    build_answer_chain(model)이 5개 모두로 답함. 검색 평가도 같은 5개로 함. 모델만 바뀌고 프롬프트·생성 설정은 같음
 2. 채점(grade_answer): 생성 결과와 문항 자료를 평가 함수(검색·LLM 판정·robustness(강건성)·운영)에
@@ -35,6 +36,11 @@ EVALUATORS = (retrieval.evaluate, judge.evaluate, robustness.evaluate, operation
 # 검색 수 = 모델 입력 수 = 검색 평가 k(Hit@1~5). 서비스 검색 API 기본값(app/search_api.py SearchRequest.limit)과 같아야 함
 RETRIEVAL_K = 5
 
+# 평가 전에 엔드포인트 GPU를 데우는 시험 질문. Dataset에 없는 질문을 써서
+# vLLM 접두사 캐시(prefix caching)가 평가 문항의 TTFT를 미리 앞당기지 않게 함
+WARMUP_QUESTION = "근로기준법에서 정한 1주 법정 근로시간은 몇 시간인가?"
+WARMUP_MAX_TOKENS = 64  # 데우기에는 짧은 답이면 충분 (입력은 평가와 같은 5개 청크 길이)
+
 
 def check_retrieved(prepared: dict) -> None:
     """검색 API가 기본값으로 RETRIEVAL_K개를 돌려줬는지 (다르면 검색 서버가 이전 버전이거나 기본값이 바뀐 것)"""
@@ -44,9 +50,29 @@ def check_retrieved(prepared: dict) -> None:
                            "기본값 limit=5인 app/search_api.py를 검색 서버에 다시 배포했는지 확인하세요")
 
 
+def warm_up(model) -> tuple[float, dict]:
+    """평가 전 시험 질문 하나로 엔드포인트(GPU)를 데움. 검색 → 스트리밍 생성까지 평가와 같은 경로로 한 번 돌리고,
+    Langfuse 추적·채점·CSV에는 남기지 않음. 걸린 시간(초)과 서빙 서버가 돌려준 VRAM 지표를 돌려주고,
+    실패하거나 빈 답이면 평가를 시작하지 않고 멈춤"""
+    start = time.perf_counter()
+    prepared = context_chain.invoke(WARMUP_QUESTION)  # config 없이 호출해 추적하지 않음
+    check_retrieved(prepared)
+    usage = operations.UsageCollector()  # Langfuse 처리기 없이 VRAM 지표만 받음
+    try:
+        chain = build_answer_chain(model.bind(max_tokens=WARMUP_MAX_TOKENS))
+        answer = "".join(chunk.get("answer") or "" for chunk in chain.stream(prepared, config={"callbacks": [usage]}))
+    except Exception as error:
+        raise RuntimeError(f"워밍업 질문 생성에 실패했습니다 ({type(error).__name__}). "
+                           "HF 엔드포인트가 깨어 있는지(Running) 확인한 뒤 다시 실행하세요") from error
+    if not answer.strip():
+        raise RuntimeError("워밍업 질문에 빈 답변이 왔습니다. HF 엔드포인트와 SERVICE_MODEL 이름을 확인하세요")
+    return time.perf_counter() - start, usage.memory()
+
+
 def build_model(model_id: str, base_url: str) -> ChatOpenAI:
-    """main.py와 같은 생성 설정 + 토큰 사용량 기록(stream_usage), 일시 오류 재시도"""
-    return ChatOpenAI(
+    """main.py와 같은 생성 설정 + 토큰 사용량 기록(stream_usage), 일시 오류 재시도,
+    서빙 서버가 돌려주는 VRAM 지표(metrics) 보존"""
+    return operations.EndpointChatOpenAI(
         model=model_id,
         base_url=base_url.rstrip("/") + "/v1",
         api_key=os.environ["HF_TOKEN"],
@@ -88,6 +114,7 @@ def generate(question: str, answer_chain, label: str) -> dict:
             "latency_s": end - start,
         },
         "tokens": usage.totals(),
+        "memory": usage.memory(),  # 서빙 서버가 잰 VRAM (gpu_memory_peak_mib, torch_extra_peak_mib)
     }
 
 
@@ -98,10 +125,11 @@ def make_task(model: ChatOpenAI, label: str, with_paraphrases: bool = False):
     def task(*, item, **kwargs) -> dict:
         output = generate(item.input["question"], answer_chain, label)
         if with_paraphrases:
-            output["paraphrases"] = [
-                {"question": q, "answer": generate(q, answer_chain, label)["answer"]}
-                for q in noised_questions(item)
-            ]
+            output["paraphrases"] = []
+            for q in noised_questions(item):
+                generated = generate(q, answer_chain, label)
+                # VRAM은 실험 전체 최댓값(operations.summarize_run)에 함께 셈
+                output["paraphrases"].append({"question": q, "answer": generated["answer"], "memory": generated["memory"]})
         return output
 
     return task
@@ -167,6 +195,15 @@ def main():
     if with_paraphrases:
         check_noised_questions(dataset.items)
     check_retrieved(context_chain.invoke(dataset.items[0].input["question"]))
+    model = build_model(model_id, base_url)
+    # GPU 워밍업: 첫 문항의 TTFT·Latency에 엔드포인트 첫 요청 지연(콜드 스타트)이 섞이지 않게 시험 질문을 먼저 한 번 생성
+    print(f"[{model_id}] 워밍업: 시험 질문 1개 생성 중…")
+    warmup_s, warmup_memory = warm_up(model)
+    print(f"[{model_id}] 워밍업 완료 · {warmup_s:.1f}초")
+    if all(value is None for value in warmup_memory.values()):
+        # 평가는 계속하되, 결과에 VRAM 열이 빠진다는 것을 시작할 때 알림
+        print(f"[{model_id}] 주의: 엔드포인트 응답에 VRAM 지표(metrics)가 없어 "
+              f"{', '.join(operations.VRAM_KEYS)}를 기록하지 못합니다. HF 서빙 서버 버전을 확인하세요")
     run_name = f"{model_id}-{args.dataset}-{datetime.now():%Y%m%d-%H%M%S}"
 
     try:
@@ -174,7 +211,7 @@ def main():
             name=model_id,  # Experiment 이름 = 모델 이름
             run_name=run_name,
             description=f"{model_id} · {dataset_name} · 판정 모델 {judge.model_name()}",
-            task=make_task(build_model(model_id, base_url), model_id, with_paraphrases),
+            task=make_task(model, model_id, with_paraphrases),
             evaluators=[grade_answer],
             run_evaluators=[operations.summarize_run, robustness.summarize_run],
             max_concurrency=1,  # 한 문항씩 차례로
@@ -185,6 +222,9 @@ def main():
                 "dataset": dataset_name,
                 "robustness": str(with_paraphrases).lower(),
                 "retrieval_k": str(RETRIEVAL_K),
+                "warmup_s": f"{warmup_s:.2f}",
+                # 워밍업 요청의 VRAM (평가 생성 전 기준값, 엔드포인트가 주지 않으면 빈 값)
+                **{f"warmup_{key}": "" if value is None else f"{value:.0f}" for key, value in warmup_memory.items()},
             },
         )
         path = RESULTS_DIR / f"{run_name.replace('/', '_')}.csv"  # 모델 이름에 /가 있어도 파일 하나로

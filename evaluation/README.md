@@ -21,7 +21,7 @@
 | `retrieval.py` | ② `page_hit@1~5`, ③ `context_precision@3`·`@5`, `context_precision_ranked@3`·`@5` | 모델에 준 검색 5개 출처, 정답 source·pages |
 | `judge.py` | 정확성 `answer_correctness`, 누락 `answer_completeness`, ④ `context_recall`, ⑤ `faithfulness`, ⑥ `answer_relevance` | 질문, 생성 답변, 검색 근거, 정답, 정답 근거 원문 |
 | `robustness.py` | ⑦ robustness(강건성): 문항별 `robustness`, 실험 전체 `robustness_rate` (출시 기준 90%) | 원 질문 답변, 패러프레이즈 3개 답변 |
-| `operations.py` | ⑧ `input_tokens`·`output_tokens`, ⑨ `ttft_s`, ⑩ `latency_s`, `retrieval_s`, 실험 전체 `ttft_p50_s`·`ttft_p95_s`·`latency_p50_s`·`latency_p95_s` | 생성하면서 잰 시간·토큰 |
+| `operations.py` | ⑧ `input_tokens`·`output_tokens`, ⑨ `ttft_s`, ⑩ `latency_s`, `retrieval_s`, ⑪ `gpu_memory_peak_mib`·`torch_extra_peak_mib`, 실험 전체 `ttft_p50_s`·`ttft_p95_s`·`latency_p50_s`·`latency_p95_s`·`gpu_memory_peak_max_mib`·`torch_extra_peak_max_mib` | 생성하면서 잰 시간·토큰, 서빙 서버가 돌려준 VRAM |
 
 - LLM 판정 점수는 0~1이고, 채점 이유가 점수 설명(comment)에 붙음
 - 그 밖의 파일
@@ -52,6 +52,12 @@ uv run python -m evaluation.experiment --dataset final-noised
 - 생성 전 점검 (첫 문제에서 오류 하나로 멈춤)
   - 강건성 Dataset이면 모든 문항에 `noised_questions` 3개가 있는지. 없으면 그 문항 id로 멈춤
   - 검색 API가 기본값으로 5개를 돌려주는지. 3개만 오면 `app/search_api.py`(기본 `limit=5`)를 검색 서버에 다시 배포해야 함
+- GPU 워밍업: 점검을 통과하면 실험 전에 Dataset에 없는 시험 질문(`WARMUP_QUESTION`) 하나를 평가와 같은 경로(검색 5개 → 스트리밍 생성)로 한 번 생성함
+  - 첫 문항의 TTFT·Latency에 엔드포인트 첫 요청 지연(콜드 스타트)이 섞이지 않게 하려는 것. 출력은 `WARMUP_MAX_TOKENS`(64)로 짧게
+  - Dataset에 없는 질문을 써서 vLLM 접두사 캐시가 평가 문항을 미리 데우지 않게 함
+  - Langfuse 추적·채점·CSV에는 남지 않고, 걸린 시간은 실행 메타데이터 `warmup_s`, 그 요청의 VRAM은 `warmup_gpu_memory_peak_mib`·`warmup_torch_extra_peak_mib`에 기록
+  - 실패하거나 빈 답이면 실험을 시작하지 않고 멈춤 (엔드포인트가 Running인지 확인)
+  - 응답에 VRAM 지표(metrics)가 없으면 실험은 하되 시작할 때 주의를 출력함 (결과에 VRAM 열이 빠짐)
 - `--limit N`: 앞의 N문항만 (빠른 확인용)
 - 비교: Langfuse > Datasets > 실험한 Dataset에서 실행들을 골라 Compare (같은 Dataset의 실행끼리)
 
@@ -78,6 +84,11 @@ uv run python -m evaluation.experiment --dataset final-noised
   - 이전 실행(3개)과는 모델 입력이 달라 생성 지표·입력 토큰·시간을 그대로 비교하지 않음
 - **TTFT** = 검색 + 첫 답변 토큰까지, **Latency** = 검색 + 생성 끝까지
 - **토큰 수**: 엔드포인트가 스트리밍 사용량을 줄 때만 기록
+- **VRAM** (MiB): HF 서빙 서버가 스트림 마지막 조각의 `metrics`로 돌려준 값을 그대로 기록 (`operations.EndpointChatOpenAI`가 보존, 기본 `ChatOpenAI`는 이 필드를 버림)
+  - `gpu_memory_peak_mib`: 생성 중 약 50ms마다 관측한 GPU 전체 메모리 사용량의 최댓값
+  - `torch_extra_peak_mib`: 요청 직전보다 PyTorch의 GPU 메모리 할당량이 최대 몇 MiB 늘었는지
+  - 문항 점수는 원 질문 답 생성의 값, 실험 전체 `*_max_mib`는 원 질문·패러프레이즈 답 생성 전체 중 최댓값
+  - 엔드포인트가 주지 않으면 그 점수만 빠짐
 - **answer_correctness**: 답변 주장 중 정답·원문과 일치하는 비율 (답변 거부는 0)
 - **answer_completeness**: 정답의 필수 요소 중 답변에 들어 있는 비율
 - **context_recall**: 정답 주장 중 검색 지문이 뒷받침하는 비율
@@ -88,7 +99,6 @@ uv run python -m evaluation.experiment --dataset final-noised
 
 ## 아직 없는 것
 
-- ⑪ VRAM: 모델이 원격 엔드포인트에서 돌아 클라이언트에서 잴 수 없음
 - ⑦ 세부 항목(오타·약칭·유도 질문·검색 잡음·틀린 문서)
 
 ## 시험
