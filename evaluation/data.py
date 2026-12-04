@@ -8,8 +8,13 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = PROJECT_ROOT / "evaluation" / "results"
 
-# Langfuse Datasets에 등록된 최종 평가 문항 (33문항)
-LANGFUSE_DATASET = "korag-law-final-eval"
+# 실험에 고를 수 있는 Langfuse Dataset: --dataset 이름 → (Dataset 이름, robustness(강건성) 채점 여부)
+# 강건성은 Dataset마다 고정: noised Dataset에만 패러프레이즈 질문(noised_questions)이 있음
+DATASETS = {
+    "final-eval": ("korag-law-final-eval", False),  # 최종 평가 33문항, 강건성 채점 안 함
+    "final-noised": ("korag-law-final-eval-noised", True),  # 최종 평가 33문항 + 패러프레이즈, 강건성 채점
+    "dev-noised": ("korag-law-dev-noised", True),  # 개발 39문항 + 패러프레이즈, 강건성 채점
+}
 # robustness(강건성)용 패러프레이즈 질문: 문항의 input 또는 metadata에 이 키로 3개씩 들어 있음
 NOISED_KEY, NOISED_COUNT = "noised_questions", 3
 

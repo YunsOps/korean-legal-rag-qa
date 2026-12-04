@@ -1,4 +1,4 @@
-"""⑦ robustness(강건성): 같은 뜻의 패러프레이즈 질문 3개에도 결론이 같은지 LLM 판정 (--robustness 실행에만)"""
+"""⑦ robustness(강건성): 같은 뜻의 패러프레이즈 질문 3개에도 결론이 같은지 LLM 판정 (강건성 Dataset final-noised·dev-noised 실행에만)"""
 
 from langfuse import Evaluation
 

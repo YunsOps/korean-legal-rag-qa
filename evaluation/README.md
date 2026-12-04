@@ -4,21 +4,21 @@
 
 ## 흐름 (`experiment.py`, 문항을 한 개씩 차례로)
 
-1. Langfuse Dataset `korag-law-final-eval` 33문항을 불러옴
+1. `--dataset`으로 고른 Langfuse Dataset 문항을 불러옴 (아래 표)
 2. 답변 생성 `generate()`
-   - `context_chain`이 검색 API를 한 번 호출해 상위 3개 청크(원문·순서·출처)를 만듦
+   - 서비스와 같은 `context_chain`이 검색 API를 한 번 호출해 기본 5개 청크(원문·순서·출처)로 모델 입력을 만듦. 검색 평가도 같은 5개로 함 (검색 수 = 모델 입력 수 = 검색 API 기본값)
    - `build_answer_chain(model)`이 답함. 모델만 바뀌고 프롬프트와 생성 설정은 같음
 3. 채점 `grade_answer()`: 생성 결과와 문항 자료를 아래 평가 함수 4개에 차례로 넘겨 점수와 채점 이유를 모음 (`evaluators=[grade_answer]`)
 4. 기록
    - `dataset.run_experiment()`가 모델별 Experiment로 남김
    - 검색·생성·판정 호출은 `app.tracing`으로 추적됨
-   - 같은 내용을 `evaluation/results/<모델 이름>-<시각>.csv`로도 저장
+   - 같은 내용을 `evaluation/results/<모델 이름>-<dataset>-<시각>.csv`로도 저장
 
 ## 평가 함수
 
 | 파일 | 지표 (Langfuse 점수 이름) | 쓰는 자료 |
 | --- | --- | --- |
-| `retrieval.py` | ② `page_hit@1~3`, ③ `context_precision@3`, `context_precision_ranked@3` | 검색 출처, 정답 source·pages |
+| `retrieval.py` | ② `page_hit@1~5`, ③ `context_precision@3`·`@5`, `context_precision_ranked@3`·`@5` | 모델에 준 검색 5개 출처, 정답 source·pages |
 | `judge.py` | 정확성 `answer_correctness`, 누락 `answer_completeness`, ④ `context_recall`, ⑤ `faithfulness`, ⑥ `answer_relevance` | 질문, 생성 답변, 검색 근거, 정답, 정답 근거 원문 |
 | `robustness.py` | ⑦ robustness(강건성): 문항별 `robustness`, 실험 전체 `robustness_rate` (출시 기준 90%) | 원 질문 답변, 패러프레이즈 3개 답변 |
 | `operations.py` | ⑧ `input_tokens`·`output_tokens`, ⑨ `ttft_s`, ⑩ `latency_s`, `retrieval_s`, 실험 전체 `ttft_p50_s`·`ttft_p95_s`·`latency_p50_s`·`latency_p95_s` | 생성하면서 잰 시간·토큰 |
@@ -26,23 +26,34 @@
 - LLM 판정 점수는 0~1이고, 채점 이유가 점수 설명(comment)에 붙음
 - 그 밖의 파일
   - `metrics.py`: LLM 없는 지표 계산
-  - `data.py`: `.env` 로딩, Dataset 문항의 `noised_questions`(패러프레이즈 질문 3개) 읽기·점검
+  - `data.py`: `.env` 로딩, 고를 수 있는 Dataset 목록(`DATASETS`, 강건성 고정), Dataset 문항의 `noised_questions`(패러프레이즈 질문 3개) 읽기·점검
   - `loss.py`: ① Validation Loss (학습 노트북용)
 
 ## 실행
 
 ```powershell
-uv run python -m evaluation.experiment
+uv run python -m evaluation.experiment --dataset final-noised
 ```
+
+- `--dataset` (필수): 실험할 Langfuse Dataset. 강건성(robustness) 채점 여부는 Dataset마다 고정
+
+  | `--dataset` | Langfuse Dataset | 문항 | 강건성 |
+  | --- | --- | --- | --- |
+  | `final-eval` | `korag-law-final-eval` | 33 | 안 함 |
+  | `final-noised` | `korag-law-final-eval-noised` | 33 | 함 (생성 요청 4배) |
+  | `dev-noised` | `korag-law-dev-noised` | 39 | 함 (생성 요청 4배) |
+
 
 - 평가할 모델은 `.env`의 `SERVICE_MODEL`이고, 실행 한 번에 Experiment가 하나 생김
   - `SERVICE_MODEL`은 `HF_ENDPOINT_URL`의 엔드포인트(vLLM)가 서빙하는 이름이어야 함
-  - Experiment 이름은 모델 이름, 실행 이름과 CSV 파일 이름은 `<모델 이름>-<시각>`
+  - Experiment 이름은 모델 이름, 실행 이름과 CSV 파일 이름은 `<모델 이름>-<dataset>-<시각>`
   - 다른 모델을 평가할 때는 `.env`의 `SERVICE_MODEL`만 바꿔서 다시 실행 (예: `team01-sft`). 다른 엔드포인트에 있는 모델이면 `HF_ENDPOINT_URL`도 바꿈
-- robustness(강건성)는 기본으로 켜짐: Langfuse Dataset 문항의 `noised_questions`(패러프레이즈 질문 3개, input 또는 metadata)에도 답해 채점 (생성 요청 4배). 끄려면 `--no-robustness`
-  - 실행 전에 모든 문항을 점검해, `noised_questions`가 없거나 질문 3개가 아닌 문항이 있으면 생성 전에 그 문항 id로 멈춤
+- 강건성 Dataset(`final-noised`, `dev-noised`)은 문항의 `noised_questions`(패러프레이즈 질문 3개, input 또는 metadata)에도 답해 채점
+- 생성 전 점검 (첫 문제에서 오류 하나로 멈춤)
+  - 강건성 Dataset이면 모든 문항에 `noised_questions` 3개가 있는지. 없으면 그 문항 id로 멈춤
+  - 검색 API가 기본값으로 5개를 돌려주는지. 3개만 오면 `app/search_api.py`(기본 `limit=5`)를 검색 서버에 다시 배포해야 함
 - `--limit N`: 앞의 N문항만 (빠른 확인용)
-- 비교: Langfuse > Datasets > `korag-law-final-eval`에서 실행들을 골라 Compare
+- 비교: Langfuse > Datasets > 실험한 Dataset에서 실행들을 골라 Compare (같은 Dataset의 실행끼리)
 
 ## 환경변수
 
@@ -61,7 +72,10 @@ uv run python -m evaluation.experiment
 ## 계산 기준
 
 - **관련 청크**: 정답 PDF의 정답 쪽에서 나온 청크
-- **k**: 검색 API가 돌려준 개수 (현재 `limit=3`). 설계안의 k=5·10은 API가 k를 받도록 바뀌어야 계산 가능
+- **k**: 검색 수 = 모델 입력 수 = 검색 API 기본값 5 (`evaluation/experiment.py`의 `RETRIEVAL_K`와 `app/search_api.py`의 기본 `limit`을 같이 바꿔야 함). 서비스와 평가 모두 `limit`을 보내지 않음
+  - Hit@1~5, Precision@5, ④ context_recall은 모델이 받은 5개 기준
+  - Precision@3은 3개를 쓰던 이전 실행과 비교용
+  - 이전 실행(3개)과는 모델 입력이 달라 생성 지표·입력 토큰·시간을 그대로 비교하지 않음
 - **TTFT** = 검색 + 첫 답변 토큰까지, **Latency** = 검색 + 생성 끝까지
 - **토큰 수**: 엔드포인트가 스트리밍 사용량을 줄 때만 기록
 - **answer_correctness**: 답변 주장 중 정답·원문과 일치하는 비율 (답변 거부는 0)

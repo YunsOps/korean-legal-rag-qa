@@ -26,6 +26,8 @@ qdrant = QdrantClient(
 class SearchRequest(BaseModel):
     """임베딩 전에 빈 문자열과 공백으로만 이루어진 질문을 걸러냄"""
     question: str = Field(pattern=r"\S")
+    # 돌려줄 청크 수 = 모델 입력 청크 수. 서비스·평가 모두 보내지 않아 기본 5개 (평가 RETRIEVAL_K와 같게)
+    limit: int = Field(default=5, ge=1, le=10)
 
 
 class SearchChunk(BaseModel):
@@ -64,11 +66,11 @@ def search(request: SearchRequest):
         normalize_embeddings=True,
     )
 
-    # 서비스와 생성 평가에 전달할 지문 수를 검색 단계에서 결정
+    # 요청한 수(기본 5)만큼 유사도 순서로 가져옴
     result = qdrant.query_points(
         collection_name=COLLECTION,
         query=vector.tolist(),
-        limit=3,
+        limit=request.limit,
         with_payload=["text", "source", "page", "chunk_index"],
         with_vectors=False,
     )

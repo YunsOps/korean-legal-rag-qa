@@ -62,6 +62,22 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(self.retriever.queries, ["신고 기한은?"])
         self.assertEqual(self.trace_names, ["base:context_chain", "base:answer_chain"])
 
+    def test_model_gets_all_five_retrieved_chunks_like_service(self):
+        """검색 수 = 모델 입력 수: 검색 API 기본 5개가 모두 모델 입력이 되고 서비스 context_chain과 같은 지문"""
+        model = FakeChat()
+        output = experiment.generate("신고 기한은?", build_answer_chain(model), "base")
+        self.assertEqual([s["rank"] for s in output["sources"]], [1, 2, 3, 4, 5])
+        self.assertEqual(output["sources"][4], {"rank": 5, "source": "법.pdf", "page": 3, "chunk_index": 1})
+        self.assertIn("부칙", model.seen[0][0].content)
+        self.assertIn("신고서 서식", model.seen[0][0].content)
+        self.assertEqual(output["context"], rag_chain.context_chain.invoke("신고 기한은?")["context"])
+
+    def test_stops_when_search_api_returns_other_than_five(self):
+        """검색 서버가 이전 버전(3개 고정)이면 분명한 오류로 멈춤"""
+        self.retriever.returned = 3
+        with self.assertRaisesRegex(RuntimeError, r"3개를 돌려줬습니다 \(평가 기준 5개\)"):
+            experiment.generate("신고 기한은?", build_answer_chain(FakeChat()), "base")
+
     def test_missing_usage_is_none(self):
         output = experiment.generate("신고 기한은?", build_answer_chain(FakeChat(usage=None)), "base")
         self.assertEqual(output["tokens"], {"input": None, "output": None})
@@ -129,52 +145,76 @@ class CsvTest(unittest.TestCase):
         self.assertEqual((row["page_hit@1"], row["faithfulness"], row["faithfulness_reason"]), ("1.0", "0.5", "[뒷받침] 30일"))
 
 
+ENV = {"SERVICE_MODEL": "team01-sft", "HF_ENDPOINT_URL": "https://hf.invalid", "HF_TOKEN": "test-token",
+       "LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk", "LANGFUSE_BASE_URL": "http://langfuse.invalid",
+       "RAG_SEARCH_URL": "http://search.invalid"}
+
+
 class MainTest(unittest.TestCase):
-    def test_runs_service_model_from_env_without_model_argument(self):
-        """--model 없이 .env의 SERVICE_MODEL·HF_ENDPOINT_URL로 Experiment 하나를 돌리고, 이름·CSV도 모델 이름으로"""
-        runs = []
-        dataset = SimpleNamespace(items=[dataset_item("000492"), dataset_item("000605")])
+    def run_main(self, argv, items=None, retriever=None):
+        """main()을 가짜 Langfuse·검색기로 실행: (run_experiment 인자 목록, 요청한 Dataset 이름, 검색기, write_csv mock)"""
+        runs, asked = [], []
+        dataset = SimpleNamespace(items=items if items is not None else [dataset_item("000492"), dataset_item("000605")])
         dataset.run_experiment = lambda **kwargs: runs.append(kwargs) or SimpleNamespace(item_results=[], format=str)
-        env = {"SERVICE_MODEL": "team01-sft", "HF_ENDPOINT_URL": "https://hf.invalid", "HF_TOKEN": "test-token",
-               "LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk", "LANGFUSE_BASE_URL": "http://langfuse.invalid",
-               "RAG_SEARCH_URL": "http://search.invalid"}
+        retriever = retriever or FakeRetriever()
         with (
-            mock.patch.dict(os.environ, env),
-            mock.patch("sys.argv", ["experiment", "--limit", "1"]),
+            mock.patch.dict(os.environ, ENV),
+            mock.patch("sys.argv", ["experiment", *argv]),
             mock.patch.object(experiment, "load_env"),
-            mock.patch.object(experiment, "get_client", return_value=SimpleNamespace(get_dataset=lambda name: dataset)),
+            mock.patch.object(experiment, "get_client",
+                              return_value=SimpleNamespace(get_dataset=lambda name: asked.append(name) or dataset)),
+            mock.patch.object(rag_chain, "_retriever", retriever),
             mock.patch.object(experiment, "write_csv") as write_csv,
             mock.patch.object(experiment, "flush_traces"),
             mock.patch.object(judge, "model_name", return_value="judge-model"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             experiment.main()
+        return runs, asked, dataset, write_csv
 
+    def test_runs_service_model_from_env_without_model_argument(self):
+        """--model 없이 .env의 SERVICE_MODEL·HF_ENDPOINT_URL로 Experiment 하나를 돌리고, 이름·CSV도 모델·Dataset 이름으로"""
+        runs, _, dataset, write_csv = self.run_main(["--dataset", "final-noised", "--limit", "1"])
         (run,) = runs
         self.assertEqual(run["name"], "team01-sft")
-        self.assertTrue(run["run_name"].startswith("team01-sft-"))
+        self.assertTrue(run["run_name"].startswith("team01-sft-final-noised-"))
         self.assertEqual((run["metadata"]["model"], run["metadata"]["endpoint"]), ("team01-sft", "hf.invalid"))
+        self.assertEqual(run["metadata"]["retrieval_k"], "5")
         self.assertEqual(len(dataset.items), 1)  # --limit 1
         self.assertEqual(write_csv.call_args.args[1].name, f"{run['run_name']}.csv")
-        self.assertEqual(run["metadata"]["robustness"], "true")  # 강건성 기본 켬
+
+    def test_dataset_fixes_robustness(self):
+        """final-eval은 강건성 채점 안 함, final-noised·dev-noised는 채점 (Dataset마다 고정)"""
+        expected = {"final-eval": ("korag-law-final-eval", "false"),
+                    "final-noised": ("korag-law-final-eval-noised", "true"),
+                    "dev-noised": ("korag-law-dev-noised", "true")}
+        for choice, (name, robust) in expected.items():
+            with self.subTest(choice=choice):
+                runs, asked, _, _ = self.run_main(["--dataset", choice])
+                self.assertEqual(asked, [name])
+                self.assertEqual((runs[0]["metadata"]["dataset"], runs[0]["metadata"]["robustness"]), (name, robust))
+
+    def test_final_eval_does_not_need_noised_questions(self):
+        runs, _, _, _ = self.run_main(["--dataset", "final-eval"], items=[dataset_item(noised=None)])
+        self.assertEqual(len(runs), 1)
+
+    def test_dataset_is_required_and_robustness_flag_is_gone(self):
+        for argv in ([], ["--dataset", "korag-law-final-eval"], ["--dataset", "final-eval", "--no-robustness"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.run_main(argv)
 
     def test_stops_before_generation_when_an_item_lacks_noised_questions(self):
-        """robustness 실행 전 점검: noised_questions가 없는 문항이 있으면 Experiment를 시작하지 않고 그 문항을 알림"""
-        runs = []
-        dataset = SimpleNamespace(items=[dataset_item("000492"), dataset_item("000605", noised=None)])
-        dataset.run_experiment = lambda **kwargs: runs.append(kwargs)
-        env = {"SERVICE_MODEL": "team01-sft", "HF_ENDPOINT_URL": "https://hf.invalid", "HF_TOKEN": "test-token",
-               "LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk", "LANGFUSE_BASE_URL": "http://langfuse.invalid",
-               "RAG_SEARCH_URL": "http://search.invalid"}
-        with (
-            mock.patch.dict(os.environ, env),
-            mock.patch("sys.argv", ["experiment"]),
-            mock.patch.object(experiment, "load_env"),
-            mock.patch.object(experiment, "get_client", return_value=SimpleNamespace(get_dataset=lambda name: dataset)),
-            self.assertRaisesRegex(RuntimeError, "000605.*noised_questions"),
-        ):
-            experiment.main()
-        self.assertEqual(runs, [])
+        """강건성 Dataset 실행 전 점검: noised_questions가 없는 문항이 있으면 Experiment를 시작하지 않고 그 문항을 알림"""
+        with self.assertRaisesRegex(RuntimeError, "000605.*noised_questions"):
+            self.run_main(["--dataset", "dev-noised"],
+                          items=[dataset_item("000492"), dataset_item("000605", noised=None)])
+
+    def test_stops_before_generation_when_search_api_returns_three(self):
+        """검색 서버가 재배포 전이라 3개만 주면 Experiment를 시작하지 않고 멈춤"""
+        retriever = FakeRetriever(returned=3)
+        with self.assertRaisesRegex(RuntimeError, "app/search_api.py"):
+            self.run_main(["--dataset", "final-eval"], retriever=retriever)
+        self.assertEqual(len(retriever.queries), 1)  # 점검용 검색 1회뿐
 
 
 if __name__ == "__main__":

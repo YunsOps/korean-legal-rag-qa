@@ -1,12 +1,14 @@
-"""대표 실행 파일: Langfuse Dataset korag-law-final-eval로 .env의 SERVICE_MODEL을 평가해 Experiment 기록
+"""대표 실행 파일: 고른 Langfuse Dataset으로 .env의 SERVICE_MODEL을 평가해 Experiment 기록
 
-    uv run python -m evaluation.experiment            # 33문항 전체
-    uv run python -m evaluation.experiment --limit 2  # 앞 2문항만 빠르게 확인
+    uv run python -m evaluation.experiment --dataset final-noised            # 최종 33문항 + 강건성
+    uv run python -m evaluation.experiment --dataset final-eval              # 최종 33문항, 강건성 없음
+    uv run python -m evaluation.experiment --dataset dev-noised --limit 2    # 개발 문항 앞 2개만 빠르게 확인
 
+강건성(robustness) 채점은 Dataset에 따라 고정: final-eval은 안 함, final-noised·dev-noised는 함.
 평가할 모델은 .env의 SERVICE_MODEL(HF_ENDPOINT_URL이 서빙하는 이름). 다른 모델은 .env에서 이름만 바꿔 다시 실행.
 문항을 한 개씩 차례로 처리함.
-1. 답변 생성(generate): context_chain이 검색 API를 한 번 불러 상위 3개 청크(원문·순서·출처)를 만들고
-   build_answer_chain(model)이 답함. 모델만 바뀌고 프롬프트·생성 설정은 같음
+1. 답변 생성(generate): 서비스와 같은 context_chain이 검색 API를 한 번 불러 기본 5개 청크(원문·순서·출처)를 만들고
+   build_answer_chain(model)이 5개 모두로 답함. 검색 평가도 같은 5개로 함. 모델만 바뀌고 프롬프트·생성 설정은 같음
 2. 채점(grade_answer): 생성 결과와 문항 자료를 평가 함수(검색·LLM 판정·robustness(강건성)·운영)에
    차례로 넘겨 점수와 채점 이유를 모음. Langfuse Evaluators 등록 없이 evaluators=[grade_answer]로 연결
 3. 기록: dataset.run_experiment()가 모델별 Experiment로 남기고(검색·모델 호출은 app.tracing으로 추적), CSV도 저장
@@ -25,11 +27,21 @@ from langfuse import get_client
 from app.rag_chain import build_answer_chain, context_chain
 from app.tracing import flush_traces, trace_config
 from evaluation import judge, operations, retrieval, robustness
-from evaluation.data import (LANGFUSE_DATASET, RESULTS_DIR, check_noised_questions, load_env, noised_questions,
-                             require_env)
+from evaluation.data import DATASETS, RESULTS_DIR, check_noised_questions, load_env, noised_questions, require_env
 
 # 문항마다 차례로 실행하는 평가 함수 (모든 모델에 같은 함수·설정)
 EVALUATORS = (retrieval.evaluate, judge.evaluate, robustness.evaluate, operations.evaluate)
+
+# 검색 수 = 모델 입력 수 = 검색 평가 k(Hit@1~5). 서비스 검색 API 기본값(app/search_api.py SearchRequest.limit)과 같아야 함
+RETRIEVAL_K = 5
+
+
+def check_retrieved(prepared: dict) -> None:
+    """검색 API가 기본값으로 RETRIEVAL_K개를 돌려줬는지 (다르면 검색 서버가 이전 버전이거나 기본값이 바뀐 것)"""
+    count = len(prepared["sources"])
+    if count != RETRIEVAL_K:
+        raise RuntimeError(f"검색 API가 {count}개를 돌려줬습니다 (평가 기준 {RETRIEVAL_K}개). "
+                           "기본값 limit=5인 app/search_api.py를 검색 서버에 다시 배포했는지 확인하세요")
 
 
 def build_model(model_id: str, base_url: str) -> ChatOpenAI:
@@ -47,11 +59,12 @@ def build_model(model_id: str, base_url: str) -> ChatOpenAI:
 
 
 def generate(question: str, answer_chain, label: str) -> dict:
-    """답변 생성 함수: 검색 API 1회 → 상위 3개 청크로 답변 (운영 지표용 시간·토큰도 잼)"""
+    """답변 생성 함수: 검색 API 1회(기본 5개) → 5개 청크로 답변 (운영 지표용 시간·토큰도 잼)"""
     usage = operations.UsageCollector()
     start = time.perf_counter()
     prepared = context_chain.invoke(question, config=trace_config(f"{label}:context_chain"))
     retrieved = time.perf_counter()
+    check_retrieved(prepared)
 
     config = trace_config(f"{label}:answer_chain")
     config["callbacks"].append(usage)
@@ -133,31 +146,35 @@ def write_csv(result, path) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dataset", default=LANGFUSE_DATASET)
-    parser.add_argument("--robustness", action=argparse.BooleanOptionalAction, default=True,
-                        help="Dataset 문항의 noised_questions 3개에도 답해 robustness(강건성) 채점 "
-                             "(생성 4배, 기본 켬, 끄려면 --no-robustness)")
+    parser.add_argument("--dataset", required=True, choices=list(DATASETS),
+                        help="실험할 Langfuse Dataset. final-eval은 강건성 채점 안 함, "
+                             "final-noised·dev-noised는 noised_questions 3개에도 답해 강건성 채점 (생성 4배)")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수의 문항만 (빠른 확인용)")
     args = parser.parse_args()
+    dataset_name, with_paraphrases = DATASETS[args.dataset]
 
     load_env()
     require_env("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL",
                 "RAG_SEARCH_URL", "HF_ENDPOINT_URL", "HF_TOKEN", "SERVICE_MODEL")
     model_id, base_url = os.environ["SERVICE_MODEL"], os.environ["HF_ENDPOINT_URL"]
 
-    dataset = get_client().get_dataset(args.dataset)
+    dataset = get_client().get_dataset(dataset_name)
     if args.limit:
         dataset.items = dataset.items[: args.limit]
-    if args.robustness:
-        check_noised_questions(dataset.items)  # 생성 전에 모든 문항을 점검해 첫 문제에서 멈춤
-    run_name = f"{model_id}-{datetime.now():%Y%m%d-%H%M%S}"
+    # 생성 전 점검 (첫 문제에서 오류 하나로 멈춤): 문항 수, 패러프레이즈 질문, 검색 API가 5개를 돌려주는지
+    if not dataset.items:
+        raise RuntimeError(f"Dataset {dataset_name}에 문항이 없습니다")
+    if with_paraphrases:
+        check_noised_questions(dataset.items)
+    check_retrieved(context_chain.invoke(dataset.items[0].input["question"]))
+    run_name = f"{model_id}-{args.dataset}-{datetime.now():%Y%m%d-%H%M%S}"
 
     try:
         result = dataset.run_experiment(
             name=model_id,  # Experiment 이름 = 모델 이름
             run_name=run_name,
-            description=f"{model_id} · 판정 모델 {judge.model_name()}",
-            task=make_task(build_model(model_id, base_url), model_id, args.robustness),
+            description=f"{model_id} · {dataset_name} · 판정 모델 {judge.model_name()}",
+            task=make_task(build_model(model_id, base_url), model_id, with_paraphrases),
             evaluators=[grade_answer],
             run_evaluators=[operations.summarize_run, robustness.summarize_run],
             max_concurrency=1,  # 한 문항씩 차례로
@@ -165,7 +182,9 @@ def main():
                 "model": model_id,
                 "endpoint": urlparse(base_url).netloc,
                 "judge": judge.model_name(),
-                "robustness": str(args.robustness).lower(),
+                "dataset": dataset_name,
+                "robustness": str(with_paraphrases).lower(),
+                "retrieval_k": str(RETRIEVAL_K),
             },
         )
         path = RESULTS_DIR / f"{run_name.replace('/', '_')}.csv"  # 모델 이름에 /가 있어도 파일 하나로
