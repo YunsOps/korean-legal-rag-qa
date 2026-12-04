@@ -12,12 +12,13 @@ st.set_page_config(page_title="법률 문서 질의응답", initial_sidebar_stat
 
 
 def read_step(lines: Iterator[str], expected: str) -> dict:
-    """서버에서 보낸 한 단계의 실제 처리 시간과 결과 수신"""
+    """서버의 처리 단계 또는 답변 생성 중 전송된 본문 조각 수신"""
     line = next(lines, None)
     if not line:
         raise ValueError("처리가 끝나기 전에 서버 응답이 종료됐어요.")
     step = json.loads(line)
-    if not isinstance(step, dict) or step.get("stage") not in (expected, "error"):
+    allowed = (expected, "error", "token") if expected == "generation" else (expected, "error")
+    if not isinstance(step, dict) or step.get("stage") not in allowed:
         raise ValueError("서버의 처리 단계 순서를 확인할 수 없어요.")
     if step["stage"] == "error":
         label = "근거 검색" if expected == "retrieval" else "답변 생성"
@@ -145,7 +146,14 @@ if question:
 
             output.caption(f"근거 검색 완료 · {retrieval['seconds']:.2f}초")
             with st.spinner("답변 생성 중…", show_time=True):
-                generation = read_step(lines, "generation")
+                answer_parts = []
+                while True:
+                    generation = read_step(lines, "generation")
+                    if generation["stage"] == "generation":
+                        break
+                    # 수신한 본문 조각을 누적해 생성 중인 답변을 즉시 표시
+                    answer_parts.append(generation["text"])
+                    output.markdown("".join(answer_parts))
             result = {
                 **generation["result"],
                 "question": question,

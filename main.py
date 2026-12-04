@@ -26,8 +26,8 @@ model = ChatOpenAI(
     temperature=0,
     max_tokens=1024,
     max_retries=0,
-    # 단계 알림은 서비스에서 전송하고 HF Endpoint에는 기존 방식으로 완성된 답변 요청
-    disable_streaming=True,
+    # 스트리밍 응답의 마지막 조각에 토큰 사용량 포함 요청
+    stream_usage=True,
     # Qwen 채팅 템플릿에 전달할 사고 모드 비활성화 옵션
     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
 )
@@ -68,7 +68,7 @@ def ask(request: AskRequest) -> dict:
 
 @app.post("/ask/stream")
 async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
-    """같은 RAG 체인의 검색 완료와 최종 답변을 JSON Lines로 차례로 전송"""
+    """같은 RAG 체인의 검색 완료·답변 조각·최종 결과를 JSON Lines로 전송"""
     retrieval_name = context_chain.get_name()
     started_at = perf_counter()
     try:
@@ -81,9 +81,22 @@ async def ask_stream(request: AskRequest) -> AsyncIterator[dict]:
             version="v2",
             include_names=[retrieval_name, model.get_name(), config["run_name"]],
         ):
+            if event["event"] == "on_chat_model_stream":
+                # 빈 조각을 제외한 답변 본문을 수신 즉시 화면으로 전달
+                text = event["data"]["chunk"].content
+                if isinstance(text, str) and text:
+                    yield {"stage": "token", "text": text}
             if event["event"] == "on_chat_model_end":
                 # 문자열 변환 전에 모델 응답에서 실제로 제공된 토큰 수만 보관
-                usage = event["data"]["output"].response_metadata.get("token_usage") or {}
+                message = event["data"]["output"]
+                usage = message.response_metadata.get("token_usage") or {}
+                # 스트리밍 응답의 LangChain 표준 사용량을 기존 화면 필드에 대응
+                if message.usage_metadata:
+                    usage = {
+                        "prompt_tokens": message.usage_metadata.get("input_tokens"),
+                        "completion_tokens": message.usage_metadata.get("output_tokens"),
+                        "total_tokens": message.usage_metadata.get("total_tokens"),
+                    }
                 token_usage = {
                     key: usage[key]
                     for key in ("prompt_tokens", "completion_tokens", "total_tokens")
