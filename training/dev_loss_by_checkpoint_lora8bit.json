@@ -1,0 +1,14 @@
+{
+  "metric": "dev 39문항 답변 토큰 평균 cross-entropy (토큰 가중, 답변 토큰 2,853개). 문항 평균도 함께",
+  "results": {
+    "base(0)": {"step": 0, "dev_loss_token": 0.7215, "dev_loss_item": 0.729},
+    "checkpoint-27": {"step": 27, "dev_loss_token": 0.264, "dev_loss_item": 0.24, "adapter_sha256": "7bf800905756dd58d82bb8563423382bad4bc66c2a4401083e5d428808072194"},
+    "checkpoint-54": {"step": 54, "dev_loss_token": 0.2603, "dev_loss_item": 0.2356, "adapter_sha256": "7d217daaf5cc27d5e752b370836b700e61d18a6ea17b65425f1f2ce77eb404b1"},
+    "checkpoint-81": {"step": 81, "dev_loss_token": 0.2531, "dev_loss_item": 0.2298, "adapter_sha256": "ec0bb2f3bb8c7c9000313c6820d2c8d70b85dd54fb48e5a1f83853b73f219786"},
+    "checkpoint-105": {"step": 105, "dev_loss_token": 0.2519, "dev_loss_item": 0.228, "adapter_sha256": "8f52b89f7363b9deaf226db4c73bb1d579d6cab88423f67cdef8ad4c8c0b90de"}
+  },
+  "best_by_dev_loss": 105,
+  "final_adapter_sha256": "8f52b89f7363b9deaf226db4c73bb1d579d6cab88423f67cdef8ad4c8c0b90de",
+  "final_equals_checkpoint_105": true,
+  "minutes": 5.3
+}
