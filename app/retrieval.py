@@ -24,7 +24,8 @@ class LegalRetriever(BaseRetriever):
     def _get_relevant_documents(self, query: str) -> list[Document]:
         # 저장한 지문으로 평가할 때도 모듈을 사용할 수 있도록 검색 시점에 주소를 읽음.
         url = self.search_url if self.search_url is not None else os.environ["RAG_SEARCH_URL"]
-        response = httpx.post(url, json={"question": query, "limit": self.limit}, timeout=30.0)
+        # CPU 재정렬 및 일시적인 서버 대기를 고려한 응답 대기 시간 120초 설정
+        response = httpx.post(url, json={"question": query, "limit": self.limit}, timeout=120.0)
         # 검색 장애와 정상적인 빈 결과를 구분함.
         response.raise_for_status()
 

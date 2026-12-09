@@ -21,7 +21,7 @@ class RetrieverTest(unittest.TestCase):
         with patch("app.rag_chain._retriever", retriever), patch("app.retrieval.httpx.post", return_value=response) as post:
             prepared = context_chain.invoke("신고 기한은?")
         post.assert_called_once_with(
-            "http://search.invalid/search", json={"question": "신고 기한은?", "limit": 7}, timeout=30.0
+            "http://search.invalid/search", json={"question": "신고 기한은?", "limit": 7}, timeout=120.0
         )
         self.assertEqual([s["text"] for s in prepared["sources"]], [f"근거 {i}" for i in range(1, 8)])
         self.assertEqual(prepared["context"], "\n\n".join(f"[법.pdf · {i}쪽]\n근거 {i}" for i in range(1, 8)))
