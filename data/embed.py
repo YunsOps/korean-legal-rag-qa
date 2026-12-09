@@ -1,4 +1,7 @@
-"""KoRAG 법률 원문을 페이지별로 임베딩해 Qdrant에 저장"""
+"""KoRAG 법률 원문의 하이브리드 검색용 청크·벡터·BM25 색인 적재.
+
+프로젝트 루트에서 모듈 실행: uv run python -m data.embed
+"""
 
 import os
 from itertools import batched
@@ -11,15 +14,13 @@ from dotenv import load_dotenv
 from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
 
+from app.lexical import bm25_text
+from app.rag_config import CHUNK_SIZE, COLLECTION, OVERLAP
+
 
 # KoRAG 학습·검증 PDF 원문을 담은 Parquet 폴더 경로
 SOURCE_DIR = Path(__file__).resolve().parent / "raw" / "sources"
 MODEL_NAME = "Qwen/Qwen3-Embedding-0.6B"
-COLLECTION = "korean_legal_chunks"
-
-# 검색 지문 길이 제한과 청크 경계의 문맥 보존을 위한 Qwen 토큰 수 설정
-CHUNK_SIZE = 320
-OVERLAP = 40
 # 한 번에 임베딩하고 Qdrant에 전송할 청크 수 지정
 BATCH_SIZE = 16
 
@@ -96,6 +97,21 @@ def main():
     ):
         raise ValueError(f"{COLLECTION} 컬렉션에는 이름 없는 1024차원 Cosine 벡터가 필요합니다.")
 
+    # Kiwi가 분리한 검색어를 공백 단위로 색인하여 조문 번호·숫자의 재분할 방지
+    # scoring 활성화를 통한 Qdrant 내부 BM25 점수 계산 설정
+    client.create_payload_index(
+        collection_name=COLLECTION,
+        field_name="bm25_text",
+        field_schema=models.TextIndexParams(
+            type=models.TextIndexType.TEXT,
+            tokenizer=models.TokenizerType.WHITESPACE,
+            lowercase=True,
+            min_token_len=1,
+            scoring=True,
+        ),
+        wait=True,
+    )
+
     model = SentenceTransformer(MODEL_NAME)
     print(f"임베딩 장치: {model.device}")
     uploaded = 0
@@ -111,9 +127,11 @@ def main():
         for chunk, vector in zip(batch, vectors, strict=True):
             # 파일명·쪽수·청크 번호로 같은 UUID를 생성해 같은 설정으로 재실행할 때 중복 방지
             key = f"korag/law/{chunk['source']}/{chunk['page']}/{chunk['chunk_index']}"
+            # 임베딩·답변용 원문 보존 및 BM25 전용 검색어 필드 추가
+            payload = {**chunk, "bm25_text": bm25_text(chunk["text"])}
             points.append(
                 models.PointStruct(
-                    id=str(uuid5(NAMESPACE_URL, key)), vector=vector.tolist(), payload=chunk
+                    id=str(uuid5(NAMESPACE_URL, key)), vector=vector.tolist(), payload=payload
                 )
             )
         # 서버에서 저장 완료 응답을 받은 뒤 이번 실행의 누적 청크 수 갱신

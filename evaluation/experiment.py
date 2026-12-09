@@ -8,8 +8,8 @@
 평가할 모델은 .env의 SERVICE_MODEL(HF_ENDPOINT_URL이 서빙하는 이름). 다른 모델은 .env에서 이름만 바꿔 다시 실행.
 문항을 한 개씩 차례로 처리함.
 0. 워밍업(warm_up): 평가 전에 Dataset에 없는 시험 질문 하나를 같은 경로로 생성해 엔드포인트 GPU를 데움 (기록·채점 안 함)
-1. 답변 생성(generate): 서비스와 같은 context_chain이 검색 API를 한 번 불러 기본 5개 청크(원문·순서·출처)를 만들고
-   build_answer_chain(model)이 5개 모두로 답함. 검색 평가도 같은 5개로 함. 모델만 바뀌고 프롬프트·생성 설정은 같음
+1. 답변 생성(generate): 서비스와 같은 context_chain이 검색 API를 한 번 불러 7개 청크(원문·순서·출처)를 만들고
+   build_answer_chain(model)이 7개 모두로 답함. 검색 평가도 같은 7개로 함. 모델만 바뀌고 프롬프트·생성 설정은 같음
 2. 채점(grade_answer): 생성 결과와 문항 자료를 평가 함수(검색·LLM 판정·robustness(강건성)·운영)에
    차례로 넘겨 점수와 채점 이유를 모음. Langfuse Evaluators 등록 없이 evaluators=[grade_answer]로 연결
 3. 기록: dataset.run_experiment()가 모델별 Experiment로 남기고(검색·모델 호출은 app.tracing으로 추적), CSV도 저장
@@ -26,6 +26,7 @@ from langchain_openai import ChatOpenAI
 from langfuse import get_client
 
 from app.rag_chain import build_answer_chain, context_chain
+from app.rag_config import CANDIDATE_LIMIT, CHUNK_SIZE, COLLECTION, OVERLAP, RETRIEVAL_K
 from app.tracing import flush_traces, trace_config
 from evaluation import judge, operations, retrieval, robustness
 from evaluation.data import DATASETS, RESULTS_DIR, check_noised_questions, load_env, noised_questions, require_env
@@ -33,21 +34,29 @@ from evaluation.data import DATASETS, RESULTS_DIR, check_noised_questions, load_
 # 문항마다 차례로 실행하는 평가 함수 (모든 모델에 같은 함수·설정)
 EVALUATORS = (retrieval.evaluate, judge.evaluate, robustness.evaluate, operations.evaluate)
 
-# 검색 수 = 모델 입력 수 = 검색 평가 k(Hit@1~5). 서비스 검색 API 기본값(app/search_api.py SearchRequest.limit)과 같아야 함
-RETRIEVAL_K = 5
+# 현재 코드의 실험 설정을 Langfuse 메타데이터와 CSV에 동일하게 기록
+RAG_METADATA = {
+    "retrieval_method": "hybrid",
+    "fusion": "rrf",
+    "collection": COLLECTION,
+    "chunk_size": str(CHUNK_SIZE),
+    "chunk_overlap": str(OVERLAP),
+    "candidate_limit_per_method": str(CANDIDATE_LIMIT),
+    "retrieval_k": str(RETRIEVAL_K),
+}
 
 # 평가 전에 엔드포인트 GPU를 데우는 시험 질문. Dataset에 없는 질문을 써서
 # vLLM 접두사 캐시(prefix caching)가 평가 문항의 TTFT를 미리 앞당기지 않게 함
 WARMUP_QUESTION = "근로기준법에서 정한 1주 법정 근로시간은 몇 시간인가?"
-WARMUP_MAX_TOKENS = 64  # 데우기에는 짧은 답이면 충분 (입력은 평가와 같은 5개 청크 길이)
+WARMUP_MAX_TOKENS = 64  # 데우기에는 짧은 답이면 충분 (입력은 평가와 같은 7개 청크 길이)
 
 
 def check_retrieved(prepared: dict) -> None:
-    """검색 API가 기본값으로 RETRIEVAL_K개를 돌려줬는지 (다르면 검색 서버가 이전 버전이거나 기본값이 바뀐 것)"""
+    """요청한 검색 수와 실제 모델 입력 청크 수의 일치 확인."""
     count = len(prepared["sources"])
     if count != RETRIEVAL_K:
         raise RuntimeError(f"검색 API가 {count}개를 돌려줬습니다 (평가 기준 {RETRIEVAL_K}개). "
-                           "기본값 limit=5인 app/search_api.py를 검색 서버에 다시 배포했는지 확인하세요")
+                           "app/search_api.py 배포 버전과 실험 컬렉션 적재 상태를 확인하세요")
 
 
 def warm_up(model) -> tuple[float, dict]:
@@ -85,7 +94,7 @@ def build_model(model_id: str, base_url: str) -> ChatOpenAI:
 
 
 def generate(question: str, answer_chain, label: str) -> dict:
-    """답변 생성 함수: 검색 API 1회(기본 5개) → 5개 청크로 답변 (운영 지표용 시간·토큰도 잼)"""
+    """검색 API 1회 호출 및 7개 청크 기반 답변·운영 지표 반환."""
     usage = operations.UsageCollector()
     start = time.perf_counter()
     prepared = context_chain.invoke(question, config=trace_config(f"{label}:context_chain"))
@@ -153,6 +162,7 @@ def write_csv(result, path) -> None:
     rows = []
     for r in result.item_results:
         row = {
+            **RAG_METADATA,
             "korag_id": r.item.metadata.get("korag_id"),
             "question": r.item.input["question"],
             "expected_answer": r.item.expected_output,
@@ -189,7 +199,7 @@ def main():
     dataset = get_client().get_dataset(dataset_name)
     if args.limit:
         dataset.items = dataset.items[: args.limit]
-    # 생성 전 점검 (첫 문제에서 오류 하나로 멈춤): 문항 수, 패러프레이즈 질문, 검색 API가 5개를 돌려주는지
+    # 생성 전 문항 수·패러프레이즈 질문·검색 결과 7개 확인
     if not dataset.items:
         raise RuntimeError(f"Dataset {dataset_name}에 문항이 없습니다")
     if with_paraphrases:
@@ -204,13 +214,15 @@ def main():
         # 평가는 계속하되, 결과에 VRAM 열이 빠진다는 것을 시작할 때 알림
         print(f"[{model_id}] 주의: 엔드포인트 응답에 VRAM 지표(metrics)가 없어 "
               f"{', '.join(operations.VRAM_KEYS)}를 기록하지 못합니다. HF 서빙 서버 버전을 확인하세요")
-    run_name = f"{model_id}-{args.dataset}-{datetime.now():%Y%m%d-%H%M%S}"
+    # 기존 벡터 검색 실험과 구분할 구성 이름 추가
+    rag_label = f"hybrid-c{CHUNK_SIZE}-k{RETRIEVAL_K}"
+    run_name = f"{model_id}-{args.dataset}-{rag_label}-{datetime.now():%Y%m%d-%H%M%S}"
 
     try:
         result = dataset.run_experiment(
             name=model_id,  # Experiment 이름 = 모델 이름
             run_name=run_name,
-            description=f"{model_id} · {dataset_name} · 판정 모델 {judge.model_name()}",
+            description=f"{model_id} · {dataset_name} · {rag_label} · 판정 모델 {judge.model_name()}",
             task=make_task(model, model_id, with_paraphrases),
             evaluators=[grade_answer],
             run_evaluators=[operations.summarize_run, robustness.summarize_run],
@@ -221,7 +233,7 @@ def main():
                 "judge": judge.model_name(),
                 "dataset": dataset_name,
                 "robustness": str(with_paraphrases).lower(),
-                "retrieval_k": str(RETRIEVAL_K),
+                **RAG_METADATA,
                 "warmup_s": f"{warmup_s:.2f}",
                 # 워밍업 요청의 VRAM (평가 생성 전 기준값, 엔드포인트가 주지 않으면 빈 값)
                 **{f"warmup_{key}": "" if value is None else f"{value:.0f}" for key, value in warmup_memory.items()},

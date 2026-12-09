@@ -8,6 +8,7 @@ dependencies = [
     "datasets>=5.2.0",
     "fastapi>=0.165.0",
     "httpx>=0.29.0",
+    "kiwipiepy>=0.25.1,<0.26",
     "langchain-openai>=1.8.5",
     "langfuse>=5.2.0",
     "pyarrow>=26.0.1",

@@ -1,23 +1,24 @@
-"""검색 평가: 검색 API(app/search_api.py)가 Qdrant에서 가져와 모델에 준 5개 청크로 ② Page Hit@k, ③ Context Precision
+"""검색 평가: 모델에 전달한 7개 청크 기준 Page Hit@k 및 Context Precision 계산.
 
 정답 source·pages와 답변 생성 단계가 돌려준 출처(순위·파일명·쪽)를 비교함 (LLM 없음, Qdrant 직접 조회 없음).
-검색 수 = 모델 입력 수 = 검색 API 기본값(5).
-- Hit@1~5: 상위 k개 안에 정답 쪽이 있는지
-- Context Precision@5: 모델이 받은 5개 기준
-- Context Precision@3: 상위 3개 기준 (3개를 쓰던 이전 실행과 비교용)
-④ Context Recall은 LLM 판정이라 judge.py에 있음 (모델이 받은 5개 지문 기준).
+검색 수 = 모델 입력 수 = 공통 설정의 RETRIEVAL_K.
+- Hit@1~7: 상위 k개 안에 정답 페이지 포함 여부
+- Context Precision@3·@5: 기존 실험과 비교할 상위 구간 지표 유지
+- Context Precision@7: 모델에 전달한 전체 근거 기준
+④ Context Recall은 judge.py에서 모델에 전달한 전체 지문으로 판정.
 """
 
 from langfuse import Evaluation
 
+from app.rag_config import RETRIEVAL_K
 from evaluation import metrics
 
-TOP_KS = (1, 2, 3, 4, 5)  # Hit@k를 재는 k
-PRECISION_KS = (3, 5)  # 3 = 이전 실행과 비교용, 5 = 모델 입력 전체
+TOP_KS = tuple(range(1, RETRIEVAL_K + 1))
+PRECISION_KS = tuple(sorted({3, 5, RETRIEVAL_K}))
 
 
 def evaluate(case: dict) -> list[Evaluation]:
-    """평가 함수: 순위별 정답 쪽 여부로 Hit@1~5·Precision@3·@5 (채점 이유에 순위별 출처)"""
+    """순위별 정답 페이지 여부에 따른 검색 지표 및 출처 기록."""
     sources, source, pages = case["sources"], case["source"], case["pages"]
     flags = metrics.relevance_flags(sources, source, pages)
     scores = {f"page_hit@{k}": metrics.hit_at_k(flags, k) for k in TOP_KS}

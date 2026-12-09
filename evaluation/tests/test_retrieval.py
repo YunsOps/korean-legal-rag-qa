@@ -1,4 +1,4 @@
-"""검색 평가: 모델에 준 검색 API 기본 5개로 Hit@1~5·Precision@3·@5와 채점 이유"""
+"""검색 평가의 기존 @3·@5 보존 및 신규 @7 지표 확인."""
 
 import inspect
 import unittest
@@ -20,7 +20,7 @@ def evaluate(sources):
 
 
 class RetrievalTest(unittest.TestCase):
-    def test_hit_1_to_5_and_precision_at_3_and_5(self):
+    def test_existing_scores_and_precision_at_7(self):
         scores = {e.name: e.value for e in evaluate(SOURCES)}
         self.assertEqual(
             scores,
@@ -30,10 +30,14 @@ class RetrievalTest(unittest.TestCase):
                 "page_hit@3": 1.0,
                 "page_hit@4": 1.0,
                 "page_hit@5": 1.0,
+                "page_hit@6": 1.0,
+                "page_hit@7": 1.0,
                 "context_precision@3": 1 / 3,
                 "context_precision_ranked@3": 0.5,
                 "context_precision@5": 2 / 5,
                 "context_precision_ranked@5": (1 / 2 + 2 / 5) / 2,
+                "context_precision@7": 2 / 7,
+                "context_precision_ranked@7": (1 / 2 + 2 / 5) / 2,
             },
         )
 
@@ -42,6 +46,18 @@ class RetrievalTest(unittest.TestCase):
         scores = {e.name: e.value for e in evaluate(late)}
         self.assertEqual((scores["page_hit@3"], scores["page_hit@4"], scores["page_hit@5"]), (0.0, 0.0, 1.0))
         self.assertEqual(scores["context_precision@3"], 0.0)
+
+    def test_relevant_evidence_only_at_rank_6_or_7(self):
+        """추가 전달 구간에서 처음 발견된 근거의 Hit·Precision 반영 확인."""
+        for rank in (6, 7):
+            sources = [{"rank": i, "source": "법.pdf", "page": 3 if i == rank else 1} for i in range(1, 8)]
+            scores = {e.name: e.value for e in evaluate(sources)}
+            with self.subTest(rank=rank):
+                self.assertEqual(scores["page_hit@5"], 0.0)
+                self.assertEqual(scores["page_hit@6"], float(rank == 6))
+                self.assertEqual(scores["page_hit@7"], 1.0)
+                self.assertEqual(scores["context_precision@7"], 1 / 7)
+                self.assertEqual(scores["context_precision_ranked@7"], 1 / rank)
 
     def test_other_pdf_same_page_is_not_hit(self):
         self.assertEqual({e.name: e.value for e in evaluate(SOURCES[2:])}["page_hit@1"], 0.0)

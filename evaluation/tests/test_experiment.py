@@ -62,21 +62,26 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(self.retriever.queries, ["신고 기한은?"])
         self.assertEqual(self.trace_names, ["base:context_chain", "base:answer_chain"])
 
-    def test_model_gets_all_five_retrieved_chunks_like_service(self):
-        """검색 수 = 모델 입력 수: 검색 API 기본 5개가 모두 모델 입력이 되고 서비스 context_chain과 같은 지문"""
+    def test_model_gets_all_seven_retrieved_chunks_like_service(self):
+        """검색된 7개 전체의 모델 전달 및 서비스·평가 지문 일치 확인."""
         model = FakeChat()
         output = experiment.generate("신고 기한은?", build_answer_chain(model), "base")
-        self.assertEqual([s["rank"] for s in output["sources"]], [1, 2, 3, 4, 5])
+        self.assertEqual([s["rank"] for s in output["sources"]], [1, 2, 3, 4, 5, 6, 7])
         self.assertEqual(output["sources"][4], {"rank": 5, "source": "법.pdf", "page": 3, "chunk_index": 1})
         self.assertIn("부칙", model.seen[0][0].content)
         self.assertIn("신고서 서식", model.seen[0][0].content)
+        self.assertIn("추가 신고 조건", model.seen[0][0].content)
+        self.assertIn("신고 예외 사유", model.seen[0][0].content)
         self.assertEqual(output["context"], rag_chain.context_chain.invoke("신고 기한은?")["context"])
 
-    def test_stops_when_search_api_returns_other_than_five(self):
-        """검색 서버가 이전 버전(3개 고정)이면 분명한 오류로 멈춤"""
-        self.retriever.returned = 3
-        with self.assertRaisesRegex(RuntimeError, r"3개를 돌려줬습니다 \(평가 기준 5개\)"):
-            experiment.generate("신고 기한은?", build_answer_chain(FakeChat()), "base")
+    def test_stops_when_search_api_returns_other_than_seven(self):
+        """검색 서버가 요청보다 적게 반환할 때 모델 호출 전 중단 확인."""
+        for count in (3, 5):
+            self.retriever.returned = count
+            model = FakeChat()
+            with self.subTest(count=count), self.assertRaisesRegex(RuntimeError, rf"{count}개를 돌려줬습니다 \(평가 기준 7개\)"):
+                experiment.generate("신고 기한은?", build_answer_chain(model), "base")
+            self.assertEqual(model.seen, [])
 
     def test_missing_usage_is_none(self):
         output = experiment.generate("신고 기한은?", build_answer_chain(FakeChat(usage=None)), "base")
@@ -163,6 +168,8 @@ class CsvTest(unittest.TestCase):
                 row = next(csv.DictReader(file))
         self.assertEqual((row["korag_id"], row["sources"]), ("000492", "1. 법.pdf 3쪽"))
         self.assertEqual((row["page_hit@1"], row["faithfulness"], row["faithfulness_reason"]), ("1.0", "0.5", "[뒷받침] 30일"))
+        self.assertEqual((row["retrieval_method"], row["retrieval_k"], row["chunk_size"]), ("hybrid", "7", "384"))
+        self.assertEqual(row["collection"], "korean_legal_chunks_hybrid_384")
 
 
 ENV = {"SERVICE_MODEL": "team01-sft", "HF_ENDPOINT_URL": "https://hf.invalid", "HF_TOKEN": "test-token",
@@ -204,9 +211,14 @@ class MainTest(unittest.TestCase):
         runs, _, dataset, write_csv = self.run_main(["--dataset", "final-noised", "--limit", "1"])
         (run,) = runs
         self.assertEqual(run["name"], "team01-sft")
-        self.assertTrue(run["run_name"].startswith("team01-sft-final-noised-"))
+        self.assertTrue(run["run_name"].startswith("team01-sft-final-noised-hybrid-c384-k7-"))
         self.assertEqual((run["metadata"]["model"], run["metadata"]["endpoint"]), ("team01-sft", "hf.invalid"))
-        self.assertEqual(run["metadata"]["retrieval_k"], "5")
+        expected_rag = {
+            "retrieval_method": "hybrid", "fusion": "rrf",
+            "collection": "korean_legal_chunks_hybrid_384", "chunk_size": "384",
+            "chunk_overlap": "40", "candidate_limit_per_method": "20", "retrieval_k": "7",
+        }
+        self.assertEqual({key: run["metadata"][key] for key in expected_rag}, expected_rag)
         self.assertEqual(len(dataset.items), 1)  # --limit 1
         self.assertEqual(write_csv.call_args.args[1].name, f"{run['run_name']}.csv")
 
