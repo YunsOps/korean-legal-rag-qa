@@ -10,7 +10,8 @@ from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
 
 from app.lexical import bm25_text
-from app.rag_config import CANDIDATE_LIMIT, COLLECTION, RETRIEVAL_K
+from app.rag_config import CANDIDATE_LIMIT, COLLECTION, RERANK_CANDIDATE_LIMIT, RETRIEVAL_K
+from app.reranker import rerank
 
 # Qdrant 접속 설정을 읽어오기
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
@@ -61,7 +62,7 @@ def indexed_documents() -> list[str]:
 
 @app.post("/search", response_model=list[SearchChunk])
 def search(request: SearchRequest):
-    """벡터·BM25 검색 후보를 RRF로 결합하여 원문과 출처 반환."""
+    """벡터·BM25 후보의 RRF 결합 및 재정렬 후 원문·출처 반환."""
     question = request.question.strip()
     # 의미 검색에는 원 질문 사용, BM25에는 문서 색인과 동일한 검색어 처리 적용
     vector = encoder.encode(
@@ -84,13 +85,14 @@ def search(request: SearchRequest):
         )
 
     # 점수 범위가 다른 두 검색 결과를 순위로 결합, 동일 포인트 ID는 하나로 통합
-    # 최종 상위 결과의 원문·출처만 반환하여 BM25 전처리 문자열의 모델 입력 방지
+    # 최종 전달 수와 별개로 RRF 상위 20개 확보 후 재정렬
     result = qdrant.query_points(
         collection_name=COLLECTION,
         prefetch=candidates,
         query=models.FusionQuery(fusion=models.Fusion.RRF),
-        limit=request.limit,
+        limit=RERANK_CANDIDATE_LIMIT,
         with_payload=["text", "source", "page", "chunk_index"],
         with_vectors=False,
     )
-    return [point.payload for point in result.points]
+    # 관련성이 높은 청크부터 요청 개수만 전달, 기본값 7개 유지
+    return rerank(question, [point.payload for point in result.points], request.limit)

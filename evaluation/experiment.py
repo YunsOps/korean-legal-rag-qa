@@ -26,7 +26,10 @@ from langchain_openai import ChatOpenAI
 from langfuse import get_client
 
 from app.rag_chain import build_answer_chain, context_chain
-from app.rag_config import CANDIDATE_LIMIT, CHUNK_SIZE, COLLECTION, OVERLAP, RETRIEVAL_K
+from app.rag_config import (
+    CANDIDATE_LIMIT, CHUNK_SIZE, COLLECTION, OVERLAP,
+    RERANK_CANDIDATE_LIMIT, RERANK_MODEL, RETRIEVAL_K,
+)
 from app.tracing import flush_traces, trace_config
 from evaluation import judge, operations, retrieval, robustness
 from evaluation.data import DATASETS, RESULTS_DIR, check_noised_questions, load_env, noised_questions, require_env
@@ -42,6 +45,8 @@ RAG_METADATA = {
     "chunk_size": str(CHUNK_SIZE),
     "chunk_overlap": str(OVERLAP),
     "candidate_limit_per_method": str(CANDIDATE_LIMIT),
+    "reranker_model": RERANK_MODEL,
+    "rerank_candidate_limit": str(RERANK_CANDIDATE_LIMIT),
     "retrieval_k": str(RETRIEVAL_K),
 }
 
@@ -214,8 +219,8 @@ def main():
         # 평가는 계속하되, 결과에 VRAM 열이 빠진다는 것을 시작할 때 알림
         print(f"[{model_id}] 주의: 엔드포인트 응답에 VRAM 지표(metrics)가 없어 "
               f"{', '.join(operations.VRAM_KEYS)}를 기록하지 못합니다. HF 서빙 서버 버전을 확인하세요")
-    # 기존 벡터 검색 실험과 구분할 구성 이름 추가
-    rag_label = f"hybrid-c{CHUNK_SIZE}-k{RETRIEVAL_K}"
+    # 재정렬 미적용 실험과 구분할 이름 지정, 상세 모델명은 메타데이터에 기록
+    rag_label = f"hybrid-rerank-c{CHUNK_SIZE}-k{RETRIEVAL_K}"
     run_name = f"{model_id}-{args.dataset}-{rag_label}-{datetime.now():%Y%m%d-%H%M%S}"
 
     try:

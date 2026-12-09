@@ -170,6 +170,8 @@ class CsvTest(unittest.TestCase):
         self.assertEqual((row["page_hit@1"], row["faithfulness"], row["faithfulness_reason"]), ("1.0", "0.5", "[뒷받침] 30일"))
         self.assertEqual((row["retrieval_method"], row["retrieval_k"], row["chunk_size"]), ("hybrid", "7", "384"))
         self.assertEqual(row["collection"], "korean_legal_chunks_hybrid_384")
+        self.assertEqual(row["reranker_model"], "BAAI/bge-reranker-v2-m3")
+        self.assertEqual(row["rerank_candidate_limit"], "20")
 
 
 ENV = {"SERVICE_MODEL": "team01-sft", "HF_ENDPOINT_URL": "https://hf.invalid", "HF_TOKEN": "test-token",
@@ -211,12 +213,13 @@ class MainTest(unittest.TestCase):
         runs, _, dataset, write_csv = self.run_main(["--dataset", "final-noised", "--limit", "1"])
         (run,) = runs
         self.assertEqual(run["name"], "team01-sft")
-        self.assertTrue(run["run_name"].startswith("team01-sft-final-noised-hybrid-c384-k7-"))
+        self.assertTrue(run["run_name"].startswith("team01-sft-final-noised-hybrid-rerank-c384-k7-"))
         self.assertEqual((run["metadata"]["model"], run["metadata"]["endpoint"]), ("team01-sft", "hf.invalid"))
         expected_rag = {
             "retrieval_method": "hybrid", "fusion": "rrf",
             "collection": "korean_legal_chunks_hybrid_384", "chunk_size": "384",
             "chunk_overlap": "40", "candidate_limit_per_method": "20", "retrieval_k": "7",
+            "reranker_model": "BAAI/bge-reranker-v2-m3", "rerank_candidate_limit": "20",
         }
         self.assertEqual({key: run["metadata"][key] for key in expected_rag}, expected_rag)
         self.assertEqual(len(dataset.items), 1)  # --limit 1
