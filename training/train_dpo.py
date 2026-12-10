@@ -47,7 +47,8 @@ if not os.path.isdir(DRIVE):
     from google.colab import drive
     drive.mount("/content/drive")
 os.makedirs(OUT, exist_ok=True)
-os.environ["WANDB_API_KEY"] = secret("WANDB_API_KEY")
+USE_WANDB = bool(os.environ.get("WANDB_API_KEY"))   # 키가 없으면 로그는 Drive의 log·summary JSON에만 남음
+print("wandb:", "사용" if USE_WANDB else "WANDB_API_KEY 없음, 끔")
 SFT = snapshot_download(SFT_REPO, revision=SFT_REV, token=secret("HF_TOKEN"))
 got = hashlib.sha256(open(f"{SFT}/adapter_model.safetensors", "rb").read()).hexdigest()
 assert got == SFT_SHA256, f"어댑터 해시가 PR #4 값과 다릅니다: {got}"
@@ -113,7 +114,7 @@ args = DPOConfig(
     gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
     logging_steps=1, eval_strategy="steps", eval_steps=1 if SMOKE else EVAL_STEPS,
     save_strategy="steps", save_steps=11, save_total_limit=1,   # Colab이 끊기면 이어 학습하는 용도
-    seed=SEED, report_to="wandb", run_name="qlora-r16-dpo" + TAG)
+    seed=SEED, report_to="wandb" if USE_WANDB else "none", run_name="qlora-r16-dpo" + TAG)
 
 
 class SaveBestDev(TrainerCallback):
@@ -134,9 +135,10 @@ class SaveBestDev(TrainerCallback):
 
 
 best_cb = SaveBestDev()
-wandb.init(project="korean-legal-rag-qa", name=args.run_name,
-           config=dict(method="DPO", sft=f"{SFT_REPO}@{SFT_REV}", base_model=BASE, base_revision=BASE_REV, beta=BETA,
-                       learning_rate=LR, grad_accum=GA, max_length=MAXLEN, epochs=EPOCHS, seed=SEED, warmup_steps=WARMUP))
+if USE_WANDB:
+    wandb.init(project="korean-legal-rag-qa", name=args.run_name,
+               config=dict(method="DPO", sft=f"{SFT_REPO}@{SFT_REV}", base_model=BASE, base_revision=BASE_REV, beta=BETA,
+                           learning_rate=LR, grad_accum=GA, max_length=MAXLEN, epochs=EPOCHS, seed=SEED, warmup_steps=WARMUP))
 trainer = DPOTrainer(model=model, args=args, train_dataset=train_ds, eval_dataset=dev_ds,
                      processing_class=tok, callbacks=[best_cb])
 
@@ -239,5 +241,6 @@ for t in "ABD":
     print(f"[{t}] chosen: {r['chosen']}\n    DPO 후: {answer}")
 json.dump(records, open(f"{OUT}/restore_record_after_training{TAG}.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
-wandb.run.summary.update(dict(best_step=best_cb.step, best_dev_loss=best_cb.best, minutes=round(minutes, 1), peak_vram_allocated_gib=round(peak_gib, 2)))
-wandb.finish()
+if USE_WANDB:
+    wandb.run.summary.update(dict(best_step=best_cb.step, best_dev_loss=best_cb.best, minutes=round(minutes, 1), peak_vram_allocated_gib=round(peak_gib, 2)))
+    wandb.finish()
