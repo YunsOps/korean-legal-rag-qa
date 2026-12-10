@@ -158,6 +158,12 @@ def ev(ds=None):
 # ---- 5. 사전 점검: 참조 = SFT 복사본, 토큰 잘림 없음, 답 끝 <|im_end|> 하나 ----
 assert "ref" in model.peft_config, f"DPOTrainer가 참조 어댑터를 만들지 않았습니다: {list(model.peft_config)}"
 assert not any(p.requires_grad for n, p in model.named_parameters() if ".ref." in n), "참조 어댑터가 학습되고 있습니다"
+# TRL은 4bit+bf16이면 학습 어댑터만 bf16으로 바꾸는데(dpo_trainer.py 818행), LR 5e-6 갱신이 bf16 해상도보다 작아 사라지므로
+# fp32로 남은 SFT 사본(ref)에서 되돌림. 옵티마이저는 train()에서 만들어지므로 아직 안전
+for n, p in model.named_parameters():
+    if ".default." in n:
+        p.data = model.get_parameter(n.replace(".default.", ".ref.")).data.clone()
+assert all(p.dtype == torch.float32 for n, p in model.named_parameters() if p.requires_grad), "학습 어댑터가 fp32가 아닙니다"
 ref_sum0 = adapter_sum("ref")
 assert ref_sum0 > 0 and abs(ref_sum0 - adapter_sum("default")) < 1e-6 * ref_sum0, "ref가 SFT 어댑터의 복사본이 아닙니다"
 im_end_id = tok.convert_tokens_to_ids(IM_END)
