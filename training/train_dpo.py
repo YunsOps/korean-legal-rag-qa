@@ -15,8 +15,8 @@ assert md.version("trl") == "1.20.0", f"trl 1.20.0이 필요합니다 (설치: {
 # ---- 설정 ----
 SMOKE = os.environ.get("DPO_SMOKE", "1") == "1"
 DRIVE = "/content/drive/MyDrive"
-DATA = f"{DRIVE}/project4_data/dpo"            # pairs_train.jsonl, pairs_dev.jsonl
 OUT = f"{DRIVE}/project4_qlora_dpo"
+DATA = f"{OUT}/data"                           # pairs_*.jsonl. 팀 project4_data는 공유 바로가기라 읽기 전용
 TAG = "_smoke" if SMOKE else ""
 BASE, BASE_REV = "unsloth/Qwen3-14B-unsloth-bnb-4bit", "46105e245750aad3be7fd1d81c21cb03a0e438ed"
 # PR #4 "QLoRA 파인튜닝 반영(강건성)" (team04_kgn). refs/pr/4는 움직이므로 12-10 커밋으로 고정
