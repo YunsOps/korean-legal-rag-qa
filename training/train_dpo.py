@@ -185,6 +185,14 @@ if last is None:
     m0 = ev()
     print("학습 전 dev:", m0)
     assert abs(m0["loss"] - math.log(2)) < 1e-2, "학습 전 dev loss가 ln2가 아닙니다: 참조 모델이 SFT 어댑터가 아닙니다"
+else:
+    # transformers 5.17은 어댑터가 여러 개인 체크포인트에서 ref만 불러오고 학습 어댑터(default)는 빠뜨림(5.24에서 고쳐짐)
+    sd = load_file(f"{last}/adapter_model.safetensors")
+    set_peft_model_state_dict(model, sd, adapter_name="default")
+    ck_sum = sum(v.float().abs().sum().item() for k, v in sd.items() if "lora_" in k)
+    assert abs(adapter_sum("default") - ck_sum) < 1e-6 * ck_sum, "체크포인트의 학습 어댑터를 불러오지 못했습니다"
+    assert abs(ck_sum - ref_sum0) > 1e-6 * ref_sum0, "체크포인트의 학습 어댑터가 SFT와 같습니다: 학습된 가중치가 저장되지 않았습니다"
+    print(f"체크포인트 학습 어댑터 불러옴 (LoRA 합 {ck_sum:.3f}, SFT {ref_sum0:.3f})")
 
 # ---- 6. 학습 (체크포인트가 있으면 이어서) ----
 print("이어서 학습할 체크포인트:", last)
